@@ -67,7 +67,8 @@ def resume_action(page, src_hash, png_exists, force=False, rerender=False):
     valid = page is not None and page.get("sha256") == src_hash
     status = page.get("status") if valid else None
     if rerender:
-        return RENDER if status in (TRANSLATED, RENDERED) else SKIP
+        # no_text 也重渲染：手把某个单元的类型/译文改成要翻译的，--rerender 才能生效
+        return RENDER if status in (TRANSLATED, RENDERED, NO_TEXT) else SKIP
     if force or not valid or status == FAILED:
         return TRANSLATE
     if status == NO_TEXT:

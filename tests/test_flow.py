@@ -1,9 +1,15 @@
+import base64
+import io
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 import translate_manga as tm
+from pipeline import store
 
 
 def region(rid, typ="dialogue", tr="译文", src="原文"):
@@ -22,10 +28,13 @@ class ValidatePageResultTests(unittest.TestCase):
             {"regions": [region(1), region(3)]},            # 越界
             {"regions": [region(1), region(2, "poem")]},    # 类型不合法
             {"missed": []},                                 # 没有 regions
+            {"regions": [region(1), region(2, "dialogue", " ")]},  # 对白译文为空
         ]
         for result in bad:
             with self.assertRaises(tm.GeminiError):
                 tm.validate_page_result(result, 2)
+        # 音效、标签译文为空是正常的
+        tm.validate_page_result({"regions": [region(1, "sfx", ""), region(2, "label", "")]}, 2)
 
 
 class TranslationApplyTests(unittest.TestCase):
@@ -125,6 +134,61 @@ class MissedTests(unittest.TestCase):
         self.assertEqual(review, [])
         self.assertEqual(new[0]["box"], [330, 100, 370, 400])
         self.assertTrue(new[0]["mask"].all())
+
+
+class _PaintLama:
+    def inpaint(self, img, mask):
+        out = img.copy()
+        out[mask] = 0
+        return out
+
+
+class _RenderResponse:
+    def __init__(self, data):
+        self.data = data
+
+    def json(self):
+        return self.data
+
+
+class RenderStageTests(unittest.TestCase):
+    def setUp(self):
+        self.img = np.full((100, 100, 3), 255, np.uint8)
+        m = np.zeros((20, 20), bool)
+        m[5:15, 5:15] = True
+        self.units = [{"id": 1, "box": [10, 10, 30, 30], "mask": m, "stroke": np.zeros((20, 20), bool),
+                       "bubble": None, "type": "dialogue", "translation": "你好", "source": "x"}]
+
+    def render(self, response, out):
+        with patch.object(tm, "get_lama", return_value=_PaintLama()), \
+                patch.object(tm.requests, "post", return_value=_RenderResponse(response)):
+            return tm.render_stage(self.img, self.units, [], out)
+
+    def test_partial_render_failure_raises_without_png(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "p.png")
+            with self.assertRaisesRegex(RuntimeError, "渲染失败"):
+                self.render({"success": True, "final_image": "", "failed_bubbles": [0]}, out)
+            self.assertFalse(os.path.exists(out))
+
+    def test_success_writes_png(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (100, 100), "white").save(buf, format="PNG")
+        b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "p.png")
+            self.assertEqual(self.render({"success": True, "final_image": b64, "failed_bubbles": []}, out), 1)
+            self.assertTrue(os.path.exists(out))
+            self.assertEqual(self.units[0]["clean"], "solid")
+
+
+class AffectedPagesTests(unittest.TestCase):
+    def test_pages_using_context(self):
+        with tempfile.TemporaryDirectory() as d:
+            for stem, ctx in [("p1", []), ("p2", ["p1"]), ("p3", ["p1", "p2"]), ("p4", ["p2", "p3"])]:
+                store.save_page(store.json_path(d, stem), {"version": store.VERSION, "context_pages": ctx})
+            self.assertEqual(tm.pages_using_context(d, ["p1", "p2", "p3", "p4"], "p1"), ["p2", "p3"])
+            self.assertEqual(tm.pages_using_context(d, ["p1", "p2", "p3", "p4"], "p4"), [])
 
 
 if __name__ == "__main__":

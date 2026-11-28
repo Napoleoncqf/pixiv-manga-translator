@@ -23,6 +23,8 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(ra(self.page(store.RENDERED), "h", True, force=True), store.TRANSLATE)
         self.assertEqual(ra(self.page(store.RENDERED), "h", True, rerender=True), store.RENDER)
         self.assertEqual(ra(None, "h", False, rerender=True), store.SKIP)
+        self.assertEqual(ra(self.page(store.NO_TEXT), "h", False, rerender=True), store.RENDER)
+        self.assertEqual(ra(self.page(store.FAILED), "h", False, rerender=True), store.SKIP)
 
     def test_natural_sort(self):
         names = ["a_p10.jpg", "a_p2.jpg", "a_p1.jpg"]

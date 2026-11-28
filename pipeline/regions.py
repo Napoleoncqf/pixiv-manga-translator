@@ -160,7 +160,7 @@ def build_units(instances, ctd_boxes, ctd_mask, shape):
             continue  # 极扁横条（时间戳、页码）
         m = crop(ctd_mask, b).copy()
         if m.sum() < 0.02 * bw * bh:
-            m = np.ones((bh, bw), dtype=bool)
+            continue  # CTD 自己的掩膜在框里几乎没有字：多半是误检，也没有可靠掩膜可擦
         bubble, _ = bubble_of(b, m, bubbles)
         texts.append({"cls": TEXT, "box": b, "mask": m, "score": 0.0,
                       "bubble": bubble, "origin": "ctd"})

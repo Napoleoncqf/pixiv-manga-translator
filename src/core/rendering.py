@@ -1817,18 +1817,20 @@ def re_render_text_in_bubbles(
 
 def render_bubbles_unified(
     image: Image.Image,
-    bubble_states: List["BubbleState"]
+    bubble_states: List["BubbleState"],
+    failures: Optional[List[int]] = None
 ) -> Image.Image:
     """
     使用统一的 BubbleState 列表渲染所有气泡文本。
-    
+
     这是新的核心渲染入口，所有渲染操作都应该通过此函数。
     它只依赖 BubbleState 列表，不再需要其他分散的参数。
-    
+
     Args:
         image: 要绘制文本的 PIL 图像对象（会被直接修改）
         bubble_states: BubbleState 对象列表，包含每个气泡的完整状态
-        
+        failures: 可选；传入列表时，渲染失败（字体加载失败或绘制异常）的气泡下标会追加进去
+
     Returns:
         处理后的图像（同一个对象，已被修改）
     """
@@ -1859,6 +1861,8 @@ def render_bubbles_unified(
         font = get_font(state.font_family, current_font_size)
         if font is None:
             logger.error(f"气泡 {i}: 无法加载字体 {state.font_family}，跳过渲染。")
+            if failures is not None:
+                failures.append(i)
             continue
         
         # 计算绘制参数
@@ -1950,7 +1954,9 @@ def render_bubbles_unified(
                     
         except Exception as render_e:
             logger.error(f"渲染气泡 {i} 时出错: {render_e}", exc_info=True)
-    
+            if failures is not None:
+                failures.append(i)
+
     logger.info("[统一渲染] 所有气泡文本渲染完成。")
     return image
 

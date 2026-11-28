@@ -475,8 +475,9 @@ def parallel_render():
                     )
                     state.font_size = calculated_size
         
-        # 执行渲染
-        final_image_pil = render_bubbles_unified(clean_image_pil, bubble_states)
+        # 执行渲染（failed_bubbles 记录单个气泡渲染失败的下标，供调用方判断整页是否可用）
+        failed_bubbles = []
+        final_image_pil = render_bubbles_unified(clean_image_pil, bubble_states, failed_bubbles)
         final_image = np.array(final_image_pil)
         updated_states = bubble_states
         
@@ -508,7 +509,8 @@ def parallel_render():
         return jsonify({
             'success': True,
             'final_image': encode_image_to_base64(final_image),
-            'bubble_states': bubble_states_output
+            'bubble_states': bubble_states_output,
+            'failed_bubbles': failed_bubbles
         })
         
     except Exception as e:

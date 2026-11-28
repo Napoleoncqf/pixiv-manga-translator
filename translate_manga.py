@@ -294,7 +294,8 @@ PAGE_SCHEMA = {
 
 
 def validate_page_result(result, n):
-    """regions 的编号必须恰好是 1..n，不缺、不重、不越界，类型合法。返回按编号排好的列表。"""
+    """regions 的编号必须恰好是 1..n，不缺、不重、不越界，类型合法；
+    对白 / 旁白 / 心声必须有非空译文（空的说明模型漏翻，不能当成功缓存）。返回按编号排好的列表。"""
     if not isinstance(result, dict) or not isinstance(result.get("regions"), list):
         raise GeminiError("翻译结果缺少 regions")
     by_id = {}
@@ -306,6 +307,8 @@ def validate_page_result(result, n):
             raise GeminiError(f"编号重复: {rid}")
         if r.get("type") not in UNIT_TYPES:
             raise GeminiError(f"编号 {rid} 类型不合法: {r.get('type')}")
+        if r["type"] in TRANSLATE_TYPES and not str(r.get("translation") or "").strip():
+            raise GeminiError(f"编号 {rid} 是 {r['type']} 但译文为空")
         by_id[rid] = r
     missing = [i for i in range(1, n + 1) if i not in by_id]
     if missing:
@@ -484,6 +487,12 @@ def translate_stage(img_arr, img_b64, page, cfg, prev_pages):
         print("  ⚠ Koharu 找到文字但 CTD 返回 0 个框（CTD 可能出错，补召回失效）")
     layout = build_units(instances, ctd_boxes, ctd_mask, shape)
     units, bubbles, sfx = layout["units"], layout["bubbles"], layout["sfx"]
+    if not units and sfx:
+        # 整页一个文字单元都没有、却有音效判定：可能是旁白全被误判成音效。
+        # 把音效实例交给 Gemini 判类型（判成 sfx 照样保留原图），顺带跑一次查漏。
+        for k, s in enumerate(sfx, 1):
+            s.update(id=k, origin="koharu_sfx", panel=None, stroke=crop(ctd_mask, s["box"]).copy())
+        units, sfx = sfx, []
     by_origin = {}
     for u in units:
         by_origin[u["origin"]] = by_origin.get(u["origin"], 0) + 1
@@ -542,7 +551,8 @@ def layout_box(unit, bubbles, sole_in_bubble):
     if body is None:
         body = [0, 0, bx[2] - bx[0], bx[3] - bx[1]]
     body = [body[0] + bx[0], body[1] + bx[1], body[2] + bx[0], body[3] + bx[1]]
-    sx, sy = int(0.12 * (body[2] - body[0])), int(0.12 * (body[3] - body[1]))
+    # 每边内缩 15%：椭圆内接矩形约占外接矩形的 70.7%，留到 70% 才不会顶到边线
+    sx, sy = int(0.15 * (body[2] - body[0])), int(0.15 * (body[3] - body[1]))
     inner = [body[0] + sx, body[1] + sy, body[2] - sx, body[3] - sy]
     if inner[2] <= inner[0] or inner[3] <= inner[1]:
         return list(box)
@@ -642,6 +652,11 @@ def render_stage(img_arr, units, bubbles, out_path):
     }, timeout=180).json()
     if not render.get("success"):
         raise RuntimeError(f"渲染失败: {render.get('error')}")
+    failed = render.get("failed_bubbles") or []
+    if failed:
+        # 原文已擦、译文没画上的图不能当成品；不写 PNG，页状态留在 translated，重跑只重渲染
+        ids = [todo[i]["id"] for i in failed if 0 <= i < len(todo)]
+        raise RuntimeError(f"{len(failed)} 个单元渲染失败（单元 {ids}）")
     tmp = out_path + ".tmp.png"
     b64_to_file(render["final_image"], tmp)
     os.replace(tmp, out_path)
@@ -655,6 +670,13 @@ def _serialize(page):
     out["bubbles"] = store.dump_bubbles(page.get("bubbles") or [])
     out["units"] = store.dump_units(page.get("_units") or [])
     return out
+
+
+def pages_using_context(output_dir, stems, stem):
+    """后续页里把 stem 当过上下文的页（按自然顺序）。"""
+    later = stems[stems.index(stem) + 1:] if stem in stems else []
+    return [s for s in later
+            if stem in ((store.load_page(store.json_path(output_dir, s)) or {}).get("context_pages") or [])]
 
 
 def process_page(img_path, output_dir, stems, cfg, force=False, rerender=False):
@@ -676,6 +698,7 @@ def process_page(img_path, output_dir, stems, cfg, force=False, rerender=False):
     h, w = img_arr.shape[:2]
 
     if action == store.TRANSLATE:
+        had_translation = page is not None and page.get("status") in (store.TRANSLATED, store.RENDERED)
         ext = os.path.splitext(name)[1].lower().lstrip(".")
         mime = {"jpg": "jpeg", "jpeg": "jpeg"}.get(ext, ext)
         img_b64 = f"data:image/{mime};base64," + base64.b64encode(raw).decode()
@@ -689,6 +712,10 @@ def process_page(img_path, output_dir, stems, cfg, force=False, rerender=False):
             raise
         page = _serialize(page)
         store.save_page(jp, page)  # 先落盘：渲染失败重跑时不用再调 Gemini
+        if had_translation:
+            affected = pages_using_context(output_dir, stems, stem)
+            if affected:
+                print(f"  ⚠ 本页重新翻译了；这些后续页用它当过上下文，需要时用 --force 重跑：{affected}")
         if page["status"] == store.NO_TEXT:
             print("  没有要翻译的文字")
             return store.NO_TEXT
@@ -766,7 +793,16 @@ def main():
     print(f"完成：{results}；失败 {len(failed)} 张；总用时 {time.time() - t_all:.0f}s，"
           f"Gemini 调用共 {STATS['gemini_calls']} 次")
     for f in failed:
-        print(f"  - {f}")
+        print(f"  - {f}（上次成功的图如果有会保留；JSON 标记为 failed，下次重跑）")
+    review = []
+    for fname in selected:
+        pg = store.load_page(store.json_path(output_dir, os.path.splitext(fname)[0]))
+        if pg and pg.get("needs_review"):
+            review.append(f"{fname}: " + "、".join(r.get("text") or "?" for r in pg["needs_review"]))
+    if review:
+        print("待复核（Gemini 报告有字、但没找到可靠掩膜而保留原图）：")
+        for line in review:
+            print(f"  - {line}")
     if failed:
         sys.exit(2)
 

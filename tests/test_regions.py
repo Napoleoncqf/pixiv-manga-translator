@@ -87,10 +87,11 @@ class BuildUnitsTests(unittest.TestCase):
         ctd_mask = np.zeros(self.shape, dtype=bool)
         ctd_mask[150:190, 20:30] = True
         out = self.build([inst("text", [10, 10, 60, 100])],
-                         ctd_boxes=[[12, 12, 58, 98], [18, 148, 32, 192], [100, 5, 190, 15]],
+                         ctd_boxes=[[12, 12, 58, 98], [18, 148, 32, 192], [100, 5, 190, 15],
+                                    [120, 120, 180, 180]],
                          ctd_mask=ctd_mask)
         origins = sorted(u["origin"] for u in out["units"])
-        # 第一个 CTD 框被 Koharu 覆盖、第三个是极扁横条，只补第二个
+        # 第一个被 Koharu 覆盖、第三个是极扁横条、第四个框里没有 CTD 掩膜，只补第二个
         self.assertEqual(origins, ["ctd", "koharu"])
         ctd_unit = next(u for u in out["units"] if u["origin"] == "ctd")
         self.assertTrue(ctd_unit["stroke"].any())
