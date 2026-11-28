@@ -1,0 +1,30 @@
+# ============================================
+# 翻译脚本（translate_manga.py）专用环境：venv-pipeline
+# ============================================
+# 与 Saber 后端的 venv 分开：rfdetr 需要 transformers>=5.1，
+# 后端为 PaddleOCR-VL 锁定了 transformers==4.55，两者装不进同一个环境。
+#
+# 安装：
+#   python -m venv venv-pipeline
+#   venv-pipeline/Scripts/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+#   venv-pipeline/Scripts/python -m pip install -r requirements-pipeline.txt
+# ============================================
+
+# 版面分割（Koharu Layout HighRes 用 rfdetr 1.7.0 训练）
+rfdetr==1.7.0
+
+# 修复（lama-manga 权重用 litelama 的 FFCResNetGenerator 实现装载）
+litelama==0.1.7
+
+# 基础
+numpy
+pillow
+opencv-python
+pyyaml
+requests
+python-dotenv
+safetensors
+huggingface_hub
+
+# Vertex AI 鉴权
+google-auth

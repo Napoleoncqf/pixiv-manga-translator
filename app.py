@@ -301,33 +301,39 @@ if __name__ == '__main__':
     except ImportError:
         pass  # loguru不是必需的库
     
+    # SABER_HEADLESS=1：只给 translate_manga.py 当检测/渲染后端用，
+    # 不开浏览器、不预加载 MangaOCR（新管线不调 OCR，省显存）
+    headless = os.getenv("SABER_HEADLESS", "").strip() == "1"
+
     # 打开浏览器
-    threading.Timer(1, open_browser).start()
-    
+    if not headless:
+        threading.Timer(1, open_browser).start()
+
     # 启动Sakura服务监控线程
     from src.app.api.system.tests import start_service_monitor
     start_service_monitor()
-    
+
     # 预加载MangaOCR模型
-    try:
-        # 在导入MangaOCR之前先设置日志级别
-        # 允许MangaOCR接口的INFO日志，但限制库内部的日志
-        for manga_log in ['manga_ocr.ocr', 'manga_ocr']:
-            manga_logger = logging.getLogger(manga_log)
-            manga_logger.setLevel(logging.WARNING)  # 限制库内部日志
-            # 移除控制台处理器
-            for handler in list(manga_logger.handlers):
-                if isinstance(handler, logging.StreamHandler) and handler.stream == sys.stdout:
-                    manga_logger.removeHandler(handler)
-        
-        # 确保我们自己的MangaOCR接口日志可见
-        logging.getLogger('MangaOCRInterface').setLevel(logging.INFO)
-        logging.getLogger('CoreOCR').setLevel(logging.INFO)
-            
-        from src.interfaces.manga_ocr_interface import preload_manga_ocr
-        preload_manga_ocr()
-    except Exception as e:
-        logger.warning(f"MangaOCR 预加载失败: {e}")
+    if not headless:
+        try:
+            # 在导入MangaOCR之前先设置日志级别
+            # 允许MangaOCR接口的INFO日志，但限制库内部的日志
+            for manga_log in ['manga_ocr.ocr', 'manga_ocr']:
+                manga_logger = logging.getLogger(manga_log)
+                manga_logger.setLevel(logging.WARNING)  # 限制库内部日志
+                # 移除控制台处理器
+                for handler in list(manga_logger.handlers):
+                    if isinstance(handler, logging.StreamHandler) and handler.stream == sys.stdout:
+                        manga_logger.removeHandler(handler)
+
+            # 确保我们自己的MangaOCR接口日志可见
+            logging.getLogger('MangaOCRInterface').setLevel(logging.INFO)
+            logging.getLogger('CoreOCR').setLevel(logging.INFO)
+
+            from src.interfaces.manga_ocr_interface import preload_manga_ocr
+            preload_manga_ocr()
+        except Exception as e:
+            logger.warning(f"MangaOCR 预加载失败: {e}")
     
     # 获取局域网 IP
     local_ip = get_local_ip()
