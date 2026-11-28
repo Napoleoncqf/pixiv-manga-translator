@@ -92,6 +92,7 @@ docs/
 
 # --- AI 助手配置 ---
 .claude/
+.codex/
 .gemini/
 .playwright-mcp/
 CLAUDE.md
