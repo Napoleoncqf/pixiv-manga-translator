@@ -25,6 +25,7 @@ import argparse
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from dotenv import load_dotenv
+from vertex_auth import auth_configured, build_vertex_client
 
 # 加载 .env 配置
 load_dotenv()
@@ -35,6 +36,64 @@ MODEL = os.getenv("TRANSLATE_MODEL", "gemini-3.1-pro-preview")
 FONT = os.getenv("TRANSLATE_FONT", "src/app/static/fonts/ZhanKuKuaiLeTi.ttf")
 TARGET_LANG = os.getenv("TRANSLATE_TARGET_LANG", "Chinese")
 SOURCE_LANG = os.getenv("TRANSLATE_SOURCE_LANG", "japanese")
+
+# ── Vertex 鉴权适配 ─────────────────────────────────────
+# 已配置项目时由 google-auth 使用 ADC 并自动刷新 Bearer token；旧 key 只
+# 在尚未迁移的调用环境中保留兼容路径。
+VERTEX_KEY = os.getenv("VERTEX_API_KEY", "") or GEMINI_KEY
+
+
+class _ChatRespShim:
+    """模拟 OpenAI resp.choices[0].message.content / finish_reason 的最小结构。"""
+
+    def __init__(self, text):
+        class _NS:
+            pass
+        msg, choice = _NS(), _NS()
+        msg.content = text
+        choice.message = msg
+        choice.finish_reason = "stop"
+        self.choices = [choice]
+
+
+def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
+                timeout=None, **_ignored):
+    """OpenAI chat.completions.create 的 Vertex generateContent 直替版。"""
+    contents = []
+    for msg in messages:
+        parts = []
+        c = msg.get("content")
+        if isinstance(c, str):
+            parts.append({"text": c})
+        else:
+            for item in c:
+                if item.get("type") == "text":
+                    parts.append({"text": item.get("text", "")})
+                elif item.get("type") == "image_url":
+                    head, b64 = item["image_url"]["url"].split(",", 1)
+                    mime = head[len("data:"):].split(";", 1)[0]
+                    parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        contents.append({"role": "user", "parts": parts})
+    payload = {
+        "contents": contents,
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+            # reasoning 会吃掉 maxOutputTokens，必须显式留输出余量
+            "thinkingConfig": {"thinkingBudget": 1536},
+        },
+    }
+    client = build_vertex_client()
+    r = client.post(model, payload, timeout=timeout or 300)
+    data = r.json()
+    if r.status_code != 200 or not data.get("candidates"):
+        # Do not echo response details: legacy responses can reflect request
+        # metadata, and auth material must never reach logs.
+        raise RuntimeError(f"Vertex {model} HTTP {r.status_code}")
+    cand = data["candidates"][0]
+    text = "".join(p.get("text", "") for p in
+                   cand.get("content", {}).get("parts", []))
+    return _ChatRespShim(text)
 
 
 # ── 工具函数 ─────────────────────────────────────────────
@@ -267,12 +326,6 @@ def detect_missed_bubbles_via_vision(img_pil, existing_coords, max_dim=3500):
 
     使用高分辨率（3500px）以捕获密集小气泡和大号艺术字（スマホ禁止！等）。
     """
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=GEMINI_KEY,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-    )
 
     img_w, img_h = img_pil.size
     scale = min(max_dim / img_w, max_dim / img_h, 1.0)
@@ -319,7 +372,7 @@ def detect_missed_bubbles_via_vision(img_pil, existing_coords, max_dim=3500):
 
     def run_vision_detect(system_prompt):
         try:
-            resp = client.chat.completions.create(
+            resp = chat_create(
                 model=MODEL,
                 messages=[{"role": "user", "content": [
                     {"type": "text", "text": system_prompt},
@@ -461,12 +514,6 @@ def translate_bubbles_via_vision(img_arr, coords, max_retries=2):
 
     这样 Gemini 既能看清数字/温度/卡牌等场景含义，也能读清笔画细节。
     """
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=GEMINI_KEY,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-    )
 
     if not coords:
         return []
@@ -521,7 +568,7 @@ def translate_bubbles_via_vision(img_arr, coords, max_retries=2):
     last_error = None
     for attempt in range(max_retries):
         try:
-            resp = client.chat.completions.create(
+            resp = chat_create(
                 model=MODEL,
                 messages=[{"role": "user", "content": content}],
                 temperature=0.1,
@@ -560,12 +607,6 @@ def review_translated_image(original_path, translated_path):
     Returns:
         (passed: bool, issues: list[str])
     """
-    from openai import OpenAI
-
-    client = OpenAI(
-        api_key=GEMINI_KEY,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-    )
 
     def read_b64(path):
         with open(path, "rb") as f:
@@ -578,7 +619,7 @@ def review_translated_image(original_path, translated_path):
     orig_b64 = read_b64(original_path)
     trans_b64 = read_b64(translated_path)
 
-    response = client.chat.completions.create(
+    response = chat_create(
         model="gemini-3.1-pro-preview",
         messages=[{
             "role": "user",
@@ -927,8 +968,11 @@ def main():
     output_dir = args.output_dir or os.path.join(input_dir, "translated")
     os.makedirs(output_dir, exist_ok=True)
 
-    if not GEMINI_KEY:
-        print("ERROR: GEMINI_API_KEY not set. Add it to .env file.")
+    if not auth_configured():
+        print(
+            "ERROR: Vertex ADC is not configured. Set VERTEX_PROJECT_ID/"
+            "GOOGLE_APPLICATION_CREDENTIALS, or provide a legacy API key."
+        )
         sys.exit(1)
 
     image_exts = (".jpg", ".jpeg", ".png", ".webp")

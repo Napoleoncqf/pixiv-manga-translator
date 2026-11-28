@@ -4,23 +4,16 @@
 """
 import os, re, json, base64, sys, io
 from dotenv import load_dotenv
-from openai import OpenAI
+from translate_manga import chat_create
 
 load_dotenv()
 sys.stdout.reconfigure(encoding='utf-8')
 
-GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 # 审查用 flash 模型（配额更高，足以做 QA 审查）
 MODEL = "gemini-2.5-flash"
 
 SRC_DIR = r"pixiv_download/pixiv/19291125 takepoison5/series_292133妹"
 TR_DIR  = os.path.join(SRC_DIR, "translated")
-
-client = OpenAI(
-    api_key=GEMINI_KEY,
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-)
-
 
 def read_b64(path):
     with open(path, "rb") as f:
@@ -51,7 +44,7 @@ def audit_one(orig_path, trans_path):
         "有问题的话，每条 issue 用一句话简要描述（不超过 50 字），最多列 3 个最严重的问题。\n"
         "**只输出 JSON，不要 markdown 代码块包装，不要任何说明文字。**"
     )
-    resp = client.chat.completions.create(
+    resp = chat_create(
         model=MODEL,
         messages=[{"role": "user", "content": [
             {"type": "text", "text": prompt},

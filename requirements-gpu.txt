@@ -18,6 +18,7 @@ pyyaml
 pillow
 opencv-python
 requests
+google-auth
 networkx
 shapely
 pyclipper

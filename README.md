@@ -1,5 +1,11 @@
 # Pixiv 漫画自动下载 + 翻译嵌字
 
+## 工作平台与接续
+
+2026-10-01 确认：**Windows 主端，按需维护**。漫画下载、翻译与嵌字工具集中在 `D:/Projects/manga_translator`，对应仓库为 `Napoleoncqf/pixiv-manga-translator`。
+
+接续入口为本 README 的使用与开发说明；继续任务前记录处理到的作品、有效输出和下一步。本机环境、模型和原始漫画按各自位置维护，不将仓库同步视为输入与依赖的完整迁移。
+
 > 上游 [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) 的原 README 见 [`SABER_TRANSLATOR_README.md`](./SABER_TRANSLATOR_README.md)
 
 基于 [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) 后端的全自动日漫翻译流水线：
