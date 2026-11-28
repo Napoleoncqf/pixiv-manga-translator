@@ -142,7 +142,7 @@ def sanitize_translated_text(text):
     - 日文长音符 ー 在中文里不对，换成破折号；全角波浪线换成 ASCII（渲染器竖排时统一转竖排波浪线）。
     - ♪★♡ 等符号保留：主字体缺这些字时渲染器会用系统回退字体（src/core/rendering.py 的 FALLBACK_FONTS）。
     - 数字间被错用的中文句号、逗号改回 ASCII（38。3 → 38.3）。
-    - 去掉末尾不认识的垃圾符号。
+    - 去掉末尾不认识的垃圾符号，以及句末多出来的逗号、顿号。
     """
     if not text:
         return text
@@ -155,7 +155,7 @@ def sanitize_translated_text(text):
         "[^\\w一-鿿　-〿。，！？、：；“”‘’「」『』（）—…·.,!?:;()\\-~\\s♥♡♪♬★☆]+$",
         '', text
     )
-    return text
+    return text.rstrip().rstrip("，、,")
 
 
 # ── 编号整页图与放大图 ─────────────────────────────────────
@@ -574,6 +574,8 @@ def _luma(hex_color):
 def render_stage(img_arr, units, bubbles, out_path):
     """分级擦除 → Saber 渲染 → 写 PNG。返回实际渲染的单元数。"""
     h, w = img_arr.shape[:2]
+    for u in units:  # 手改过的译文和旧 JSON 也按当前规则清理一遍
+        u["translation"] = sanitize_translated_text(u.get("translation") or "")
     todo = [u for u in units if should_render(u)]
     if not todo:
         return 0

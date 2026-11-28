@@ -862,6 +862,53 @@ def _paste_with_alpha(canvas: Image.Image, overlay: Image.Image, x: int, y: int)
         logger.warning(f"粘贴带透明度图像失败: {e}")
 
 # --- 竖排文本绘制函数（支持单字符旋转）---
+# --- 避头尾（禁则）：这些字不放在行/列首，那些字不放在行/列尾 ---
+KINSOKU_NO_START = set("，。、．,.！？!?：；:;）)」』】〕〉》”’…‥︙ー～~♪♬♥♡★☆")
+KINSOKU_NO_END = set("（(「『【〔〈《“‘")
+KINSOKU_MAX_HANG = 2  # 最多把 2 个行首标点挂到上一行末尾
+
+
+def apply_kinsoku(lines, soft_breaks, widths=None):
+    """对自动换行处做避头尾调整，返回 (lines, widths)。
+
+    - 行首是收尾标点：挂到上一行末尾（悬挂，最多 KINSOKU_MAX_HANG 个，可能略超出一格）。
+    - 上一行末尾是开括号：移到下一行开头。
+    soft_breaks 是自动换行产生的行下标；段落换行（\\n）处不动。<H> 标签开头的行不动。
+    widths 与 lines 平行的逐字宽度列表（横排用），一起调整。
+    """
+    lines = list(lines)
+    widths = [list(w) for w in widths] if widths is not None else None
+    for i in sorted(soft_breaks, reverse=True):
+        if i <= 0 or i >= len(lines):
+            continue
+        prev, cur = lines[i - 1], lines[i]
+        if prev.endswith("</H>") or prev.endswith("</h>") or cur.startswith("<"):
+            continue
+        # 上一行末尾的开括号挪到本行开头
+        k = 0
+        while k < len(prev) - 1 and prev[len(prev) - 1 - k] in KINSOKU_NO_END:
+            k += 1
+        if k:
+            lines[i - 1], lines[i] = prev[:-k], prev[-k:] + cur
+            if widths is not None:
+                widths[i - 1], widths[i] = widths[i - 1][:-k], widths[i - 1][-k:] + widths[i]
+            continue
+        # 本行开头的收尾标点挂到上一行末尾
+        n = 0
+        while n < len(cur) and n < KINSOKU_MAX_HANG and cur[n] in KINSOKU_NO_START:
+            n += 1
+        if n == 0 or (n < len(cur) and cur[n] in KINSOKU_NO_START):
+            continue  # 一长串标点（如「？？？」）挂不完，保持原样
+        lines[i - 1], lines[i] = prev + cur[:n], cur[n:]
+        if widths is not None:
+            widths[i - 1], widths[i] = widths[i - 1] + widths[i][:n], widths[i][n:]
+        if not lines[i]:
+            del lines[i]
+            if widths is not None:
+                del widths[i]
+    return lines, widths
+
+
 def draw_multiline_text_vertical(draw, text, font, x, y, max_height,
                                  fill=constants.DEFAULT_TEXT_COLOR,
                                  stroke_enabled=constants.DEFAULT_STROKE_ENABLED,
@@ -890,6 +937,7 @@ def draw_multiline_text_vertical(draw, text, font, x, y, max_height,
         canvas_image = draw._image
 
     lines = []
+    soft_breaks = set()  # 因列满自动换列而开始的列下标（段落换行不算），避头尾只处理这些
     current_line = ""
     current_column_height = 0
     line_height_approx = font.size + 1  # 字间距为1像素
@@ -947,6 +995,7 @@ def draw_multiline_text_vertical(draw, text, font, x, y, max_height,
                     # 需要换列
                     if current_line:
                         lines.append(current_line)
+                        soft_breaks.add(len(lines))
                     current_line = part
                     current_column_height = block_height
             else:
@@ -957,12 +1006,14 @@ def draw_multiline_text_vertical(draw, text, font, x, y, max_height,
                         current_column_height += line_height_approx
                     else:
                         lines.append(current_line)
+                        soft_breaks.add(len(lines))
                         current_line = char
                         current_column_height = line_height_approx
-    
+
     # 添加最后一行
     if current_line:
         lines.append(current_line)
+    lines, _ = apply_kinsoku(lines, soft_breaks)
 
     # 列宽基于字体大小估算
     column_width_approx = font.size + 3
@@ -1227,6 +1278,7 @@ def draw_multiline_text_horizontal(draw, text, font, x, y, max_width,
     # 一次遍历：分行 + 记录每个字符的宽度
     lines = []
     line_char_widths = []  # 每行的字符宽度列表
+    soft_breaks = set()  # 因行满自动换行而开始的行下标（\n 换行不算），避头尾只处理这些
     current_line = ""
     current_line_widths = []
     current_line_width = 0
@@ -1253,6 +1305,7 @@ def draw_multiline_text_horizontal(draw, text, font, x, y, max_width,
             if current_line:
                 lines.append(current_line)
                 line_char_widths.append(current_line_widths)
+                soft_breaks.add(len(lines))
             current_line = char
             current_line_widths = [char_width]
             current_line_width = char_width
@@ -1261,6 +1314,7 @@ def draw_multiline_text_horizontal(draw, text, font, x, y, max_width,
     if current_line:
         lines.append(current_line)
         line_char_widths.append(current_line_widths)
+    lines, line_char_widths = apply_kinsoku(lines, soft_breaks, line_char_widths)
 
     if not lines:
         return

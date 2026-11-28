@@ -49,6 +49,7 @@ class SanitizeTests(unittest.TestCase):
     def test_trailing_garbage_and_quotes(self):
         self.assertEqual(tm.sanitize_translated_text("好的“吧”"), "好的“吧”")
         self.assertEqual(tm.sanitize_translated_text("好的###"), "好的")
+        self.assertEqual(tm.sanitize_translated_text("来看你的吧，"), "来看你的吧")
 
     def test_symbols_kept_for_fallback_fonts(self):
         self.assertEqual(tm.sanitize_translated_text("好♪"), "好♪")
