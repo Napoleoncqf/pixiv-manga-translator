@@ -9,131 +9,135 @@
 > 上游 [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) 的原 README 见 [`SABER_TRANSLATOR_README.md`](./SABER_TRANSLATOR_README.md)
 
 基于 [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) 后端的全自动日漫翻译流水线：
-**Pixiv 下载 → 检测气泡 → Gemini Vision 翻译 → 自适应背景擦除 → 中文嵌字**
+**Pixiv 下载 → 版面分割 → Gemini Vision 翻译 → 分级擦除 → 中文嵌字**
 
 | 功能 | 工具 |
 |------|------|
 | 一键下载 Pixiv 用户作品 / series | `download_pixiv.py` |
-| 批量翻译嵌字 | `translate_manga.py` |
-| 后端服务 | Saber-Translator (`app.py`) |
+| 批量翻译嵌字 | `translate_manga.py`（跑在 `venv-pipeline`） |
+| CTD 检测 + 文字渲染后端 | Saber-Translator `app.py`（跑在 `venv`） |
+| 对比原图审查译图 | `audit_translations.py` |
 
 ## 核心特性
 
-- **圆润可爱字体**：使用站酷快乐体 (ZCOOL KuaiLe)，贴近商业漫画翻译风格
-- **保留原文颜色**：从像素采样文字颜色，女生红棕、男生深灰自动区分
-- **双输入 Vision 翻译**：同时发送**带编号标注的整页缩略图** + **每个气泡的放大截图**给 Gemini，结合全局场景上下文翻译，避免 OCR 误读数字/温度/卡牌点数
-- **Vision 全面检测补漏**：CTD 漏检后 Gemini Vision 二次扫描，找出所有标题、角色简介段落、小气泡
-- **自适应背景色擦除**：采样气泡实际背景色填充（而非硬白底），彩色气泡自然融入画面
-- **智能过滤**：跳过音效字 (SFX)、时间标注 (AM 0:30)、非日文文字
-- **方向智能判定**：按气泡形状 + 译文长度决定竖/横排，含数字一律横排避免小数点错位
-- **文字清理**：sanitize 修正日文长音符 ー、装饰符号 ♡♪★、数字间的全角句号
+- **本地版面分割**：[Koharu Layout HighRes](https://huggingface.co/mayocream/koharu-layout-highres)（RF-DETR Seg 2XL，Apache-2.0）一次给出文字 / 音效字 / 气泡 / 分镜的框和掩膜；CTD 只做补召回和笔画级掩膜
+- **每页一次 Gemini 调用**：带编号的整页图 + 每个单元的放大图，结构化 JSON 返回原文、译文、类型（对白 / 旁白 / 心声 / 音效 / 标签 / 非日文 / 看不清），同时报告漏检的字
+- **分级擦除**：掩膜外一圈像素颜色均匀就纯色填充，有网点、线稿、画面就用 [lama-manga](https://huggingface.co/mayocream/lama-manga) 修复；只改掩膜内的像素
+- **跨页上下文**：前 3 页的原文 / 译文、自动积累的术语表、可选的 `series.yaml`（角色、称呼、口癖、固定译法）一起进提示词；文字颜色提示说话人
+- **中间结果落盘**：每页 `<页>.json` 记录单元、掩膜、译文；断点续跑不重调 Gemini，手改译文后 `--rerender` 秒级重出图
+- **圆润字体 + 原文颜色**：站酷快乐体；文字颜色取自原图笔画；气泡独占时用整个气泡内部排版，字号更大
+- **宁可不翻也不错翻**：音效字、角色标签、非日文、看不清的字保留原图；漏检框拿不到可靠掩膜就记"待复核"，不乱擦
 
-## 翻译管线（B+B 方案）
+## 翻译管线
 
 ```
-CTD 检测 ─┬─→ MangaOCR (仅用于过滤 SFX/非日文)
-         └─→ Vision 补漏扫描（捕获 CTD 漏掉的标题/简介/小气泡）
+原图 ─┬─→ Koharu 分割（text / onomatopoeia / bubble / panel）
+      └─→ Saber 后端 CTD（补召回 + 笔画掩膜）
                     │
                     ↓
-              颜色采样 + 过滤
+     生成翻译单元：归属气泡、气泡内音效按对白、按分镜阅读顺序编号
                     │
                     ↓
-          [Gemini Vision 翻译]
-     整页带编号缩略图 + N 张气泡放大图
-          → 返回 JSON 翻译结果
+   [Gemini] 编号整页图 + 单元放大图 + 术语表 + 前 3 页译文
+   → regions（原文/译文/类型）+ missed（漏检框）+ glossary_additions
                     │
                     ↓
-        背景色采样 + 气泡 polygon 白底擦除
+     漏检框：匹配整页音效实例 → 局部重跑 Koharu → CTD 掩膜 → 都没有就待复核
                     │
                     ↓
-              渲染中文译文 → 保存
+     校验通过立即写 <页>.json（之后的步骤失败也不用重调 Gemini）
+                    │
+                    ↓
+     分级擦除（纯色 / lama-manga）→ Saber 渲染 → <页>_translated.png
 ```
 
-相比早期版本的改进：
-- **不再依赖 LAMA 修复**：直接在气泡 polygon 内填充采样的背景色，避免了复杂背景下的残留问题
-- **不再依赖 MangaOCR 做翻译**：Vision 看图识字更准，尤其是数字、温度、时间等
-- **不再需要重试循环 + 审查机制**：单次跑通，没有 `_REVIEW.png`
+## 过滤与类型
 
-## 智能过滤规则
-
-| 规则 | 说明 | 示例 |
-|------|------|------|
-| 无日文内容 | OCR 结果不含假名/汉字 | "AM 6:00", "Amazon" |
-| 极扁横条 | 宽高比 > 4 且高度 < 80px | 时间标注、页码 |
-| 音效字 | 竖排宽度 < 45px 且文本 ≤ 2 字符 | "ドキ"（但保留"むー"等短对话） |
-| 角色分类标签 | OCR 文本完全匹配 `長女/次女/三女` 等 | 保留原图不翻译不擦除 |
-| Vision 补检 | 绕过 SFX/尺寸过滤，但标签词仍会过滤 | CTD 漏检的标题/简介 |
-| 空译文 | 跳过擦除与渲染，保留原图 | Vision 看不清返回的空字符串 |
-
-## 渲染方向判定
-
-漫画中文约定：**默认竖排**（符合阅读习惯），只有明确应该横排的情况才横排。
-
-| 条件 | 方向 |
+| 情况 | 处理 |
 |------|------|
-| 译文含数字 | **横排**（避免小数点竖排错位） |
-| 译文仅 1 字 | **横排** |
-| 横扁标题框（宽 > 高 × 1.3） | **横排 + 大字号**（用于艺术字标题） |
-| 气泡宽 > 高 × 1.5 | **横排** |
-| 其他 | **竖排** |
+| Koharu 判为音效且在气泡外 | 不送翻译，保留原图 |
+| 气泡内被判成音效（「!」「で?」之类短句） | 按对白送翻译 |
+| 同一处既判文字又判音效（装饰标题常见） | 送翻译，由 Gemini 判类型 |
+| Gemini 判为 sfx / label / non_japanese / unreadable | 不擦不渲染，保留原图 |
+| 原文或译文是跳过词（默认：長女/次女/三女 等角色标签） | 同上 |
+| CTD 补召回的极扁横条（宽高比 > 4 且高 < 80） | 丢弃（时间戳、页码） |
+
+## 排版规则
+
+漫画中文约定：**默认竖排**。
+
+| 条件 | 方向 / 处理 |
+|------|------|
+| 译文含数字、只有一个字、只有 ？！ | 横排 |
+| 气泡外的横扁标题（宽 > 高 × 1.3 且高 < 150） | 横排，排版框高度扩一倍 |
+| 排版框宽 > 高 × 1.5 | 横排 |
+| 其他 | 竖排 |
+| 单元独占一个气泡 | 用气泡内部（腐蚀掉尾巴、四周留 12%）当排版框 |
+| 背景复杂、走了 LaMa 的字 | 加描边（深色字白边，浅色字黑边） |
 
 ## 环境要求
 
-- Python 3.10+
-- NVIDIA GPU（推荐，CPU 也可运行）
+- Python 3.10+（本机 3.13）
+- NVIDIA GPU，16GB 显存够用（翻译脚本峰值约 4.2GB + 后端 CTD）；CPU 也能跑但慢
 - Windows / Linux / macOS
 
 ## 安装
 
-### 1. 创建虚拟环境
+两个虚拟环境：Saber 后端为 PaddleOCR-VL 锁定了 `transformers==4.55`，而 rfdetr 需要 `transformers>=5.1`，装不进同一个环境。
+
+### 1. 后端环境 `venv`
 
 ```bash
 python -m venv venv
-source venv/Scripts/activate  # Windows (Git Bash)
-# venv\Scripts\activate.bat   # Windows (cmd)
-# source venv/bin/activate    # Linux/Mac
+venv/Scripts/python -m pip install -r requirements-gpu.txt
+venv/Scripts/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+venv/Scripts/python -m pip install python-dotenv
+# CPU 版用 requirements-cpu.txt
 ```
 
-### 2. 安装依赖
+### 2. 翻译脚本环境 `venv-pipeline`
 
 ```bash
-# GPU 版（推荐，需要 NVIDIA GPU）
-pip install -r requirements-gpu.txt
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-
-# CPU 版
-pip install -r requirements-cpu.txt
-
-# 翻译脚本额外依赖
-pip install python-dotenv
+python -m venv venv-pipeline
+venv-pipeline/Scripts/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+venv-pipeline/Scripts/python -m pip install -r requirements-pipeline.txt
 ```
 
-### 3. 下载所需模型
+### 3. 下载模型（`models/` 不进仓库）
 
 ```bash
-# CTD 文字检测模型
+# CTD（后端用）
 mkdir -p models/ctd
 curl -L -o models/ctd/comictextdetector.pt \
   https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt
 
-# MangaOCR 模型会在首次运行时自动从 HuggingFace 下载
-# 注：当前管线已不依赖 LAMA 做擦除，无需下载 LAMA 模型
+# Koharu Layout HighRes（版面分割）
+mkdir -p models/koharu-layout
+for f in model.safetensors config.json LICENSE NOTICE; do
+  curl -L -o models/koharu-layout/$f https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/$f
+done
+# 校验：sha256sum models/koharu-layout/model.safetensors
+# 应为 03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255
+
+# lama-manga（擦除）
+mkdir -p models/lama-manga
+for f in lama-manga.safetensors config.json; do
+  curl -L -o models/lama-manga/$f https://huggingface.co/mayocream/lama-manga/resolve/main/$f
+done
 ```
 
-### 4. 构建前端（可选，仅 Web UI 需要）
+### 4. 构建前端（可选，仅 Saber Web UI 需要）
 
 ```bash
-cd vue-frontend
-npm install
-npm run build
-cd ..
+cd vue-frontend && npm install && npm run build && cd ..
 ```
 
-### 5. 配置 API Key
+### 5. 配置 Vertex AI
 
 ```bash
 cp .env.example .env
-# 编辑 .env，填入 GEMINI_API_KEY
+# 推荐 ADC：填 VERTEX_PROJECT_ID（或 GOOGLE_CLOUD_PROJECT）、VERTEX_LOCATION，
+# 并设置 GOOGLE_APPLICATION_CREDENTIALS；没有项目配置时才回退旧的 VERTEX_API_KEY / GEMINI_API_KEY
 ```
 
 ## 使用流程
@@ -141,10 +145,11 @@ cp .env.example .env
 ### 第一步：启动 Saber-Translator 后端
 
 ```bash
-# 终端 1
-python app.py
+# 终端 1：只当检测/渲染后端用（不开浏览器、不预加载 MangaOCR，省显存）
+SABER_HEADLESS=1 venv/Scripts/python app.py
+# PowerShell： $env:SABER_HEADLESS="1"; venv\Scripts\python app.py
 ```
-后端会监听 `http://127.0.0.1:5000`，必须保持运行。
+后端监听 `http://127.0.0.1:5000`，翻译期间保持运行。想用 Saber 的 Web UI 时去掉 `SABER_HEADLESS`。
 
 ### 第二步：下载 Pixiv 作品
 
@@ -186,82 +191,121 @@ pixiv_download/
 ### 第三步：批量翻译
 
 ```bash
-# 默认翻译 3sisters/ 目录到 3sisters/translated/
-python translate_manga.py
+# 终端 2
+P=venv-pipeline/Scripts/python
+S="pixiv_download/pixiv/19291125 takepoison5/series_292133妹"
 
-# 指定输入/输出目录
-python translate_manga.py "pixiv_download/pixiv/19291125 takepoison5/series_292133妹" output/
+$P translate_manga.py "$S"                  # 输出到 $S/translated/
+$P translate_manga.py "$S" output/          # 指定输出目录
+$P translate_manga.py "$S" --pages '137178529_p0*,1416*'   # 只跑部分页（通配符）
+$P translate_manga.py "$S" --force          # 忽略已有结果，重新检测翻译
+$P translate_manga.py "$S" --rerender       # 只用 JSON 重新擦除和渲染，不调 Gemini
 ```
 
-支持**断点续跑**：已完成的图（输出目录里存在 `_translated.png`）会自动跳过，中途中断后直接重新运行即可。
+页面按文件名里的数字自然排序（`_p2` 在 `_p10` 前），并按这个顺序翻译，好让后面的页用上前面的译文和术语。
+
+**断点续跑**：每页的 `<页>.json` 记录源图哈希和状态（`no_text` / `translated` / `rendered` / `failed`）。重跑时已出图的页跳过；已翻译但没出图的页只渲染、不调 Gemini；失败的页重跑；源图变了自动重来。
+
+**手改译文**：编辑输出目录里 `<页>.json` 的 `units[].translation`，再跑 `--rerender`。`needs_review` 里是 Gemini 报告了、但没找到可靠掩膜而保留原图的地方，可以对照检查。
+
+### 可选：系列配置 `series.yaml`
+
+放在输入图片目录里：
+
+```yaml
+characters:
+  - name: 長女          # 日文名或标签
+    zh: 大姐            # 中文译名
+    call: 姐姐          # 别人怎么称呼她（可选）
+    speech: 说话带「〜ですわ」  # 口癖、语气（可选）
+    color: "#b5523b"    # 台词文字颜色（可选，提示说话人）
+glossary:               # 固定译法（优先于自动术语表）
+  ゲーム: 游戏
+skip_words: [長女, 次女, 三女]   # 原样保留不翻译的词；不写就用默认的角色标签词
+notes: 三姐妹日常，口语化、轻松
+```
+
+没有这个文件也能跑：Gemini 每页报告的新术语会存进页 JSON，后面的页自动沿用。
+
+### 审查
+
+```bash
+venv-pipeline/Scripts/python audit_translations.py "$S"            # 默认对比 $S/translated
+```
+审查结果写到 `audit_result.json`；拿不到有效审查结果的图判为不合格。
 
 ## 配置项 (.env)
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `GEMINI_API_KEY` | (必填) | Gemini API Key |
-| `TRANSLATE_MODEL` | `gemini-3.1-pro-preview` | Vision 翻译/检测模型 |
+| `VERTEX_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT` | — | Vertex 项目（配了就走 ADC） |
+| `VERTEX_LOCATION` | `global` | Vertex 区域 |
+| `GOOGLE_APPLICATION_CREDENTIALS` | — | 服务账号 JSON 路径 |
+| `VERTEX_API_KEY` / `GEMINI_API_KEY` | — | 没有项目配置时的旧 key 回退 |
+| `TRANSLATE_MODEL` | `gemini-3.1-pro-preview` | 翻译模型 |
+| `AUDIT_MODEL` | `gemini-2.5-flash` | 审查模型 |
 | `TRANSLATE_FONT` | `src/app/static/fonts/ZhanKuKuaiLeTi.ttf` | 渲染字体 |
-| `TRANSLATE_TARGET_LANG` | `Chinese` | 目标语言 |
-| `TRANSLATE_SOURCE_LANG` | `japanese` | 源语言 |
 | `TRANSLATE_API_BASE` | `http://127.0.0.1:5000/api` | 后端地址 |
+| `SABER_HEADLESS` | 空 | 后端设为 `1` 时不开浏览器、不预加载 MangaOCR |
 
 ## 项目结构
 
 ```
 manga_translator/
-├── app.py                   # Saber-Translator 后端入口
-├── download_pixiv.py        # Pixiv 下载脚本（支持 series/用户/单张）
-├── translate_manga.py       # 翻译嵌字脚本（核心）
-├── .env.example             # 配置模板
-├── README.md                # 本文档
-├── SABER_TRANSLATOR_README.md  # 上游 Saber-Translator 原文档
-├── src/                     # Saber-Translator 后端源码
-│   └── app/static/fonts/
-│       └── ZhanKuKuaiLeTi.ttf  # 站酷快乐体
-├── models/                  # AI 模型目录（需手动下载）
-│   └── ctd/                 # CTD 文字检测
-├── pixiv_download/          # Pixiv 下载输出（gitignore）
-└── 3sisters/                # 测试图片
-    └── translated/          # 翻译结果（gitignore）
+├── app.py                      # Saber-Translator 后端入口
+├── translate_manga.py          # 翻译嵌字主流程（Gemini 调用、单元翻译、排版、续跑）
+├── pipeline/                   # 本地处理模块（venv-pipeline）
+│   ├── layout.py               # Koharu 版面分割
+│   ├── regions.py              # 翻译单元生成、气泡归属、阅读顺序
+│   ├── inpaint.py              # 分级擦除（纯色 / lama-manga）
+│   ├── masks.py                # 框与掩膜工具、RLE
+│   ├── store.py                # 页 JSON 落盘、续跑判定
+│   └── context.py              # series.yaml、前文与术语表
+├── vertex_auth.py              # Vertex 鉴权（ADC / 旧 key）
+├── audit_translations.py       # 对比原图审查译图
+├── download_pixiv.py           # Pixiv 下载
+├── requirements-pipeline.txt   # venv-pipeline 依赖
+├── requirements-gpu.txt / requirements-cpu.txt   # 后端 venv 依赖
+├── tests/                      # 单元测试
+├── src/                        # Saber-Translator 后端源码（渲染器在 src/core/rendering.py）
+├── models/                     # 模型（不进仓库）：ctd/、koharu-layout/、lama-manga/
+├── pixiv_download/             # Pixiv 下载输出（gitignore）
+└── 3sisters/                   # 测试图片
 ```
 
 ## 开发说明
 
-### 翻译管线分步 API
-
-`translate_manga.py` 调用 Saber-Translator 后端的以下 API：
+### 后端接口
 
 | 步骤 | API | 作用 |
 |------|-----|------|
-| 检测 | `POST /api/parallel/detect` | CTD 检测气泡坐标 + polygon |
-| OCR | `POST /api/parallel/ocr` | MangaOCR 识别文字（仅用于过滤） |
-| 渲染 | `POST /api/parallel/render` | 在擦除后的图上渲染中文 |
+| 检测 | `POST /api/parallel/detect` | CTD 框 + `raw_mask`（文字像素掩膜，补召回和笔画级擦除用） |
+| 渲染 | `POST /api/parallel/render` | 在擦除后的图上按 `bubble_states` 渲染中文（关掉 OCR 与后端修复） |
 
-### 客户端处理（不依赖后端）
+### 测试
 
-- **Vision 翻译**：`translate_bubbles_via_vision()` - 整页标注 + crop 双输入调 Gemini
-- **Vision 补检**：`detect_missed_bubbles_via_vision()` - 用 Gemini 找 CTD 漏掉的区域
-- **像素颜色采样**：`extract_text_color()` - 从暗像素取中位色作为文字颜色
-- **背景色采样**：`sample_bubble_bg_color()` - 取气泡内亮像素中位色作为填充色
-- **过滤规则**：`is_bubble_text()` - 根据尺寸 + OCR 内容过滤 SFX
-- **窄框扩展**：`expand_narrow_coords()` - 竖排窄框横扩到 140px
-- **文字清理**：`sanitize_translated_text()` - 修正日文标点/数字句号
+```bash
+venv-pipeline/Scripts/python -m unittest discover tests
+```
+覆盖：Gemini 响应处理（截断 / 拦截 / HTTP 错误）、结果校验、单元生成与阅读顺序、掩膜 RLE、分级擦除（掩膜外像素不变）、LaMa 非 8 倍数尺寸、续跑判定、上下文只取前序页、漏检处理、排版方向。
 
 ## 已知限制
 
-- **极密集小气泡**：多个小气泡堆在一起时，渲染器无法完美排版，字号偏小
-- **艺术字/粗体装饰**：画面上的大号装饰字（如 `スマホ禁止！`）Vision 视觉识别准确率低，可能输出错误翻译
-- **角色标签**：`長女/次女/三女` 等标签默认保留原图不翻译（汉字本身中文读者可读）
-- **无对话页**：纯画面页（无任何文字）会跳过，不产生输出文件（正常行为）
-- **JPEG 压缩图**：高度压缩的图片在背景采样时可能轻微失真
+- **一句话被头像、注音拆开**：同一气泡被拆成几个单元时，提示词会要求连读，但排版仍是分块的
+- **强风格化艺术字、手写小标签**：Koharu 和 Gemini 都可能认不出，会保留原图（漏检的记进 `needs_review`）
+- **Koharu 在彩色网络漫画上**：模型卡说明角色名牌类标签多半漏检；这类本来就保留原图
+- **复杂背景上的大面积字**：lama-manga 能补网点和线稿，补大块画面时可能失真（没有接扩散模型）
+- **竖排连续标点**：Saber 会把 3 个以上连续的 ？！ 整体旋转；只有 ？！ 的短句已改为横排
+- **无对话页**：记为 `no_text`，不产生输出文件（正常行为）
 
 ## 致谢
 
-- [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) - 提供完整的漫画翻译后端框架
+- [Saber-Translator](https://github.com/MashiroSaber03/Saber-Translator) - 漫画翻译后端框架（CTD、渲染器）
+- [Koharu Layout HighRes](https://huggingface.co/mayocream/koharu-layout-highres) - 版面分割模型（Apache-2.0）
+- [lama-manga](https://huggingface.co/mayocream/lama-manga) / [LaMa](https://github.com/advimman/lama) - 漫画修复模型（MIT）
+- [rf-detr](https://github.com/roboflow/rf-detr) / [litelama](https://pypi.org/project/litelama/) - 模型推理实现
 - [gallery-dl](https://github.com/mikf/gallery-dl) - Pixiv 下载支持
 - [zyddnys/manga-image-translator](https://github.com/zyddnys/manga-image-translator) - CTD 检测模型
-- [MangaOCR](https://github.com/kha-white/manga-ocr) - 日文 OCR
 - [站酷快乐体](https://www.zcool.com.cn/special/zcoolfonts/) - 免费商用圆润字体
 - [Google Gemini](https://ai.google.dev/) - 视觉翻译与场景理解
 

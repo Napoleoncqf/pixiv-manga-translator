@@ -240,19 +240,59 @@ Gemini Vision 对普通字体的日文读取非常准确。但：
 
 ---
 
-## 附：Pipeline 核心常量
+## 九、2026-11 升级：本地分割 + 每页一次调用 + 分级擦除
+
+调研 GitHub 上的同类项目（koharu、BallonsTranslator、comic-translate、Saber v3.5）后发现，检测、擦字、排版这几步已经有更好的开源方案，于是把它们换掉，只保留 Gemini 看图翻译这个强项。
+
+### 改了什么
+
+| 环节 | 之前 | 之后 |
+|------|------|------|
+| 检测 | CTD + 两次 Gemini 查漏 + MangaOCR 过滤 | Koharu Layout HighRes 分割（文字 / 音效 / 气泡 / 分镜），CTD 只补召回 |
+| Gemini 调用 | 每页 3 次 | 每页 1 次（翻译顺带查漏），无字页 0 次 |
+| 擦字 | 整个气泡 polygon 填背景色，补检区域用矩形色块 | 掩膜外一圈均匀就纯色，否则 lama-manga，掩膜外像素不动 |
+| 上下文 | 每页独立 | 前 3 页译文 + 自动术语表 + 可选 series.yaml |
+| 中间结果 | 不落盘 | 每页 JSON；改译文 `--rerender` 秒级出图 |
+
+### 踩过的坑
+
+1. **依赖冲突要提前查**。rfdetr 要 `transformers>=5.1`，Saber 后端为 PaddleOCR-VL 锁了 4.55。硬装会把后端搞坏，只能开第二个 venv。翻译脚本本来就通过 HTTP 调后端，拆成两个进程反而干净。
+2. **大图直接喂分割模型会爆显存**。rfdetr 会把全部 160 个候选掩膜放大到输入图尺寸再筛，3000 多像素高的页峰值 9.4GB。先把图缩到模型输入分辨率（1920）再推理，峰值降到 4.2GB，结果不变。
+3. **`strict=False` 会静默吞掉权重不匹配**。litelama 默认这样装权重，键名错了也不报错，只是输出变烂。换模型权重时自己用 `strict=True` 装，对不上直接报错。
+4. **按置信度取舍会漏翻装饰标题**。「〜上映中〜」这种装饰字体同时被判成文字和音效，音效分数还更高。改成：两种判定重叠时保留文字单元，让 Gemini 判类型（判成音效照样不翻）。多一个单元，不多一次调用。
+5. **Gemini 的 box_2d 只能当定位用**。它报告的漏检框常常只框住一部分，方向也可能偏。拿到框后先找整页检测里重叠的实例，再在附近重跑分割，拿不到可靠掩膜就保留原图、记"待复核"，不拿模型的框直接擦。
+6. **提示词里的否定句会被过度执行**。"不要保留日文标点"让模型把标点全删了，还用空格顶替。改成正面要求"换成中文标点"并举一个例子就好了。
+7. **渲染器有自己的排版规则**。Saber 会把竖排里 3 个以上连续的 ？！ 整体旋转 90 度；只有问号的气泡（「？？？」）改成横排。纯色底上的字加描边反而显脏，只给 LaMa 修过的复杂背景描边。
+8. **"看起来能用"的 bug 能藏很久**。sanitize 的正则里写了 `""''`，那个 `''` 把字符串截成两段，Python 隐式拼接后正则照样能跑，只是少了弯引号。之前的 `_ChatRespShim` 永远报 `finish_reason=stop`，截断的回复也被当成正常结果。开 `-W error` 编译一遍、给错误路径写单测，这类问题才会暴露。
+
+### 一句话
+
+**先看别人已经做到哪一步**：这次升级的大部分组件都是现成的开源模型，真正要自己写的是把它们接起来的规则（单元怎么划、什么时候信模型、什么时候保留原图）。
+
+---
+
+## 附：Pipeline 核心常量（2026-11 版）
 
 ```python
-# 关键参数
-TRANSLATE_MODEL = "gemini-3.1-pro-preview"  # Pro 质量好但有配额，Flash 兜底
-FONT = "ZhanKuKuaiLeTi.ttf"                 # 站酷快乐体，圆润可爱适合漫画
-MAX_TOKENS_VISION = 12000                    # Pro reasoning 占大量 token，要给够
-VISION_DETECT_MAX_DIM = 3500                 # 检测分辨率，越高越能看清小气泡
+# translate_manga.py
+TRANSLATE_MODEL = "gemini-3.1-pro-preview"   # thinkingLevel=HIGH，maxOutputTokens=32000
+ANNOTATED_PAGE_MAX_DIM = 2400                # 编号整页图长边（同时用来查漏）
 
-# 过滤规则
-SFX_WIDTH_THRESHOLD = 45      # 宽 < 45 且 ≤ 2 字符视为音效字
-ART_AREA_PER_CHAR = 5000       # 每字面积 > 5000 px 视为艺术字 SFX
-ROLE_LABEL_WORDS = {"長女", "次女", "三女", ...}  # 角色标签保留原图
+# pipeline/layout.py —— Koharu Layout HighRes 的 config.json
+RESOLUTION = 1920                            # 推理前先把页面缩到这个长边
+THRESHOLDS = {"text": 0.25, "onomatopoeia": 0.3, "bubble": 0.5, "panel": 0.4}
+
+# pipeline/regions.py
+IN_BUBBLE_FRACTION = 0.5     # 实例掩膜一半以上在气泡里算气泡内
+CTD_RECALL_MAX_COVER = 0.3   # CTD 框被 Koharu 覆盖不到 30% 才补成新单元
+
+# pipeline/inpaint.py
+UNIFORM_SPREAD = 24          # 掩膜外一圈像素每通道 p90-p10 不超过它就纯色填充
+STROKE_DIST = 60             # 与背景色距离超过它的像素算文字笔画（取文字颜色）
+LAMA_MAX_SIDE = 1024         # LaMa 输入长边上限
+
+# pipeline/context.py
+PREV_PAGES = 3               # 提示词里带前几页的原文/译文
 ```
 
-这些数字都是从失败案例里调出来的，不是拍脑袋定的。
+这些数字一部分来自模型卡（Koharu 的阈值和分辨率），一部分来自样本页调试。
