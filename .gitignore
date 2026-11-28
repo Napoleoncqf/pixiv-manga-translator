@@ -27,6 +27,7 @@ wheels/
 # --- 虚拟环境 ---
 .venv/
 venv/
+venv-pipeline/
 ENV/
 env/
 
@@ -68,6 +69,10 @@ pixiv_download/
 # --- 审查运行时输出 ---
 audit_result.json
 redo/
+
+# --- 评测输出 / 子代理临时文件 ---
+eval/
+.harness-tmp/
 
 # --- Node ---
 node_modules/
