@@ -2,18 +2,24 @@
 
 对比原图和翻译图，用 Gemini Vision 严格检查每张图，输出需要重跑的列表。
 """
-import os, re, json, base64, sys, io
+import os, json, base64, sys, argparse
 from dotenv import load_dotenv
-from translate_manga import chat_create
+from translate_manga import GeminiError, gemini_json
 
 load_dotenv()
 sys.stdout.reconfigure(encoding='utf-8')
 
 # 审查用 flash 模型（配额更高，足以做 QA 审查）
-MODEL = "gemini-2.5-flash"
+MODEL = os.getenv("AUDIT_MODEL", "gemini-2.5-flash")
 
-SRC_DIR = r"pixiv_download/pixiv/19291125 takepoison5/series_292133妹"
-TR_DIR  = os.path.join(SRC_DIR, "translated")
+AUDIT_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "ok": {"type": "BOOLEAN"},
+        "issues": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["ok", "issues"],
+}
 
 def read_b64(path):
     with open(path, "rb") as f:
@@ -38,76 +44,36 @@ def audit_one(orig_path, trans_path):
         "- 服装英文 Logo\n"
         "- 艺术字标题翻译质量一般但能看懂\n"
         "- 轻微的 JPEG 压缩模糊\n\n"
-        "**回复格式**（严格 JSON，最多列 3 个最严重问题）：\n"
-        '{"ok": true/false, "issues": ["问题1", "问题2"]}\n'
         "没有问题返回 ok: true, issues: []。\n"
-        "有问题的话，每条 issue 用一句话简要描述（不超过 50 字），最多列 3 个最严重的问题。\n"
-        "**只输出 JSON，不要 markdown 代码块包装，不要任何说明文字。**"
+        "有问题的话，每条 issue 用一句话简要描述（不超过 50 字），最多列 3 个最严重的问题。"
     )
-    resp = chat_create(
-        model=MODEL,
-        messages=[{"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": f"data:image/{orig_mime};base64," + read_b64(orig_path)}},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + read_b64(trans_path)}},
-        ]}],
-        temperature=0.1,
-        max_tokens=2500,
-        timeout=120
-    )
-    raw = resp.choices[0].message.content.strip()
-    finish_reason = resp.choices[0].finish_reason
-
-    def parse_json_attempt(text):
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return None
-
-    # 剥代码块
-    cleaned = raw
-    if cleaned.startswith("```"):
-        parts = cleaned.split("```", 2)
-        if len(parts) >= 2:
-            cleaned = parts[1]
-            if cleaned.startswith("json"):
-                cleaned = cleaned[4:]
-            cleaned = cleaned.strip()
-    if cleaned.endswith("```"):
-        cleaned = cleaned[:-3].rstrip()
-
-    # 1) 直接 parse
-    result = parse_json_attempt(cleaned)
-    # 2) 截断补全：若缺少 } 或 ]，尝试补上
-    if result is None:
-        patched = cleaned
-        # 去掉可能未闭合的尾部字符串
-        if patched.count('"') % 2 == 1:
-            patched = patched.rsplit('"', 1)[0]  # 丢掉最后一个未闭合字符串
-        # 补齐未闭合的 [ 和 {
-        open_braces = patched.count('{') - patched.count('}')
-        open_brackets = patched.count('[') - patched.count(']')
-        if open_brackets > 0:
-            patched = patched.rstrip(',').rstrip() + ']' * open_brackets
-        if open_braces > 0:
-            patched = patched.rstrip(',').rstrip() + '}' * open_braces
-        result = parse_json_attempt(patched)
-    # 3) 找第一个 { 到最后一个 }
-    if result is None:
-        first = cleaned.find("{")
-        last = cleaned.rfind("}")
-        if first >= 0 and last > first:
-            result = parse_json_attempt(cleaned[first:last+1])
-
-    if result is not None and isinstance(result, dict):
-        return result.get("ok", True), result.get("issues", [])
-
-    # 解析失败：保守处理，假定 OK（避免所有图都被误标为失败）
-    trunc_hint = f" (truncated, finish={finish_reason})" if finish_reason == "length" else ""
-    return True, [f"PARSE_FAILED{trunc_hint}: {raw[:200]}"]
+    try:
+        result = gemini_json(
+            AUDIT_SCHEMA,
+            model=MODEL,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/{orig_mime};base64," + read_b64(orig_path)}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + read_b64(trans_path)}},
+            ]}],
+            temperature=0.1,
+            max_tokens=4000,
+            timeout=120
+        )
+    except GeminiError as e:
+        # 拿不到有效审查结果就判不合格，不再默认放行
+        return False, [f"审查失败: {e}"]
+    return bool(result.get("ok")), list(result.get("issues") or [])
 
 
 def main():
+    parser = argparse.ArgumentParser(description="用 Gemini 对比原图审查翻译结果")
+    parser.add_argument("src_dir", help="原图目录")
+    parser.add_argument("tr_dir", nargs="?", default=None, help="翻译结果目录（默认: 原图目录/translated）")
+    args = parser.parse_args()
+    SRC_DIR = args.src_dir
+    TR_DIR = args.tr_dir or os.path.join(SRC_DIR, "translated")
+
     files = sorted([f for f in os.listdir(TR_DIR) if f.endswith("_translated.png")])
     print(f"Auditing {len(files)} translated images...\n")
 

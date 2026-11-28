@@ -31,34 +31,35 @@ from vertex_auth import auth_configured, build_vertex_client
 load_dotenv()
 
 API_BASE = os.getenv("TRANSLATE_API_BASE", "http://127.0.0.1:5000/api")
-GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 MODEL = os.getenv("TRANSLATE_MODEL", "gemini-3.1-pro-preview")
 FONT = os.getenv("TRANSLATE_FONT", "src/app/static/fonts/ZhanKuKuaiLeTi.ttf")
 TARGET_LANG = os.getenv("TRANSLATE_TARGET_LANG", "Chinese")
 SOURCE_LANG = os.getenv("TRANSLATE_SOURCE_LANG", "japanese")
 
-# ── Vertex 鉴权适配 ─────────────────────────────────────
-# 已配置项目时由 google-auth 使用 ADC 并自动刷新 Bearer token；旧 key 只
-# 在尚未迁移的调用环境中保留兼容路径。
-VERTEX_KEY = os.getenv("VERTEX_API_KEY", "") or GEMINI_KEY
+# ── Vertex 调用（鉴权在 vertex_auth.py：有项目配置走 ADC，否则回退旧 key）──
+
+class GeminiError(RuntimeError):
+    """Gemini 调用没有拿到完整的正常结果（被拦截、截断、HTTP 错误、JSON 不合法）。"""
 
 
-class _ChatRespShim:
-    """模拟 OpenAI resp.choices[0].message.content / finish_reason 的最小结构。"""
+# 思考档位：Gemini 3 系列用 thinkingLevel，2.5 系列用 thinkingBudget（token 数）
+_THINKING_BUDGETS = {"low": 1536, "high": 8192}
 
-    def __init__(self, text):
-        class _NS:
-            pass
-        msg, choice = _NS(), _NS()
-        msg.content = text
-        choice.message = msg
-        choice.finish_reason = "stop"
-        self.choices = [choice]
+
+def _thinking_config(model, level):
+    if str(model).startswith("gemini-3"):
+        return {"thinkingLevel": level.upper()}
+    return {"thinkingBudget": _THINKING_BUDGETS[level]}
 
 
 def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
-                timeout=None, **_ignored):
-    """OpenAI chat.completions.create 的 Vertex generateContent 直替版。"""
+                timeout=None, response_schema=None, thinking="low"):
+    """调用 Vertex generateContent，返回模型输出的文本。
+
+    messages 沿用 OpenAI 的 text / image_url(data URL) 写法。给了 response_schema
+    就要求模型按该 schema 返回 JSON。只有 finishReason == STOP 才算成功，其余一律抛
+    GeminiError（不把截断或被拦截的输出当成正常结果）。
+    """
     contents = []
     for msg in messages:
         parts = []
@@ -74,26 +75,48 @@ def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
                     mime = head[len("data:"):].split(";", 1)[0]
                     parts.append({"inline_data": {"mime_type": mime, "data": b64}})
         contents.append({"role": "user", "parts": parts})
-    payload = {
-        "contents": contents,
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens,
-            # reasoning 会吃掉 maxOutputTokens，必须显式留输出余量
-            "thinkingConfig": {"thinkingBudget": 1536},
-        },
+    gen_config = {
+        "temperature": temperature,
+        # 思考 token 也算在 maxOutputTokens 里，必须给输出留足余量
+        "maxOutputTokens": max_tokens,
+        "thinkingConfig": _thinking_config(model, thinking),
     }
+    if response_schema is not None:
+        gen_config["responseMimeType"] = "application/json"
+        gen_config["responseSchema"] = response_schema
+    payload = {"contents": contents, "generationConfig": gen_config}
     client = build_vertex_client()
     r = client.post(model, payload, timeout=timeout or 300)
-    data = r.json()
-    if r.status_code != 200 or not data.get("candidates"):
-        # Do not echo response details: legacy responses can reflect request
-        # metadata, and auth material must never reach logs.
-        raise RuntimeError(f"Vertex {model} HTTP {r.status_code}")
-    cand = data["candidates"][0]
-    text = "".join(p.get("text", "") for p in
-                   cand.get("content", {}).get("parts", []))
-    return _ChatRespShim(text)
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code != 200:
+        # 只报 HTTP 码和错误枚举（如 RESOURCE_EXHAUSTED）：旧 key 方式的错误详情
+        # 可能回显请求元数据，凭据不能进日志。
+        status = (data.get("error") or {}).get("status", "")
+        raise GeminiError(f"Vertex {model} HTTP {r.status_code} {status}".rstrip())
+    block = (data.get("promptFeedback") or {}).get("blockReason")
+    if block:
+        raise GeminiError(f"Vertex {model} 请求被拦截: {block}")
+    cands = data.get("candidates") or []
+    if not cands:
+        raise GeminiError(f"Vertex {model} 没有返回候选结果")
+    cand = cands[0]
+    finish = cand.get("finishReason", "")
+    if finish != "STOP":
+        raise GeminiError(f"Vertex {model} 未正常结束: finishReason={finish or '空'}")
+    return "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])
+                   if not p.get("thought"))
+
+
+def gemini_json(response_schema, **kwargs):
+    """chat_create + JSON 解析；解析失败同样抛 GeminiError。"""
+    text = chat_create(response_schema=response_schema, **kwargs)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise GeminiError(f"返回内容不是合法 JSON: {e}") from e
 
 
 # ── 工具函数 ─────────────────────────────────────────────
@@ -372,7 +395,8 @@ def detect_missed_bubbles_via_vision(img_pil, existing_coords, max_dim=3500):
 
     def run_vision_detect(system_prompt):
         try:
-            resp = chat_create(
+            result = gemini_json(
+                {"type": "ARRAY", "items": {"type": "ARRAY", "items": {"type": "INTEGER"}}},
                 model=MODEL,
                 messages=[{"role": "user", "content": [
                     {"type": "text", "text": system_prompt},
@@ -383,13 +407,6 @@ def detect_missed_bubbles_via_vision(img_pil, existing_coords, max_dim=3500):
                 max_tokens=8000,
                 timeout=180
             )
-            raw = (resp.choices[0].message.content or "").strip()
-            m = re.search(r'\[[\s\S]*\]', raw)
-            if not m:
-                return []
-            result = json.loads(m.group())
-            if not isinstance(result, list):
-                return []
             out = []
             for c in result:
                 if isinstance(c, list) and len(c) == 4:
@@ -565,125 +582,44 @@ def translate_bubbles_via_vision(img_arr, coords, max_retries=2):
         content.append({"type": "text", "text": f"【气泡 {i+1} 的放大图】"})
         content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
 
+    keys = [str(i + 1) for i in range(len(coords))]
+    schema = {
+        "type": "OBJECT",
+        "properties": {k: {"type": "STRING"} for k in keys},
+        "required": keys,
+    }
     last_error = None
     for attempt in range(max_retries):
         try:
-            resp = chat_create(
+            result = gemini_json(
+                schema,
                 model=MODEL,
                 messages=[{"role": "user", "content": content}],
                 temperature=0.1,
-                max_tokens=12000,  # Pro 3.1 reasoning 模型思考占大量 token，需要留足输出空间
+                max_tokens=16000,  # 思考 token 也计入上限，给足输出余量
+                thinking="high",
                 timeout=300
             )
-            # content 可能是 None（空响应或全用于 reasoning）
-            raw = (resp.choices[0].message.content or "").strip()
-            # 提取 JSON 对象
-            m = re.search(r'\{[\s\S]*\}', raw)
-            if m:
-                result = json.loads(m.group())
-                if isinstance(result, dict):
-                    # 按编号顺序取回
-                    out = []
-                    for i in range(len(coords)):
-                        v = result.get(str(i + 1), result.get(i + 1, ""))
-                        out.append(str(v) if v is not None else "")
-                    return out
-        except Exception as e:
+            return validate_numbered_translations(result, len(coords))
+        except GeminiError as e:
             last_error = e
             print(f"     ⚠ Gemini Vision 翻译尝试 {attempt+1}/{max_retries} 失败: {e}")
-            continue
 
-    print(f"     ✗ Vision 翻译全部失败，回退空字符串。最后错误: {last_error}")
-    return [""] * len(coords)
+    # 不再静默回退成空译文：整页失败，交给 main 记入失败列表，不输出图
+    raise GeminiError(f"Vision 翻译 {max_retries} 次都失败: {last_error}")
 
 
-# ── 审查函数 ─────────────────────────────────────────────
-
-def review_translated_image(original_path, translated_path):
-    """用 Gemini 视觉审查翻译后的图片（对比原图）。
-
-    同时发送原图和翻译图，让模型对比检查修复质量。
-
-    Returns:
-        (passed: bool, issues: list[str])
-    """
-
-    def read_b64(path):
-        with open(path, "rb") as f:
-            return base64.b64encode(f.read()).decode()
-
-    def get_mime(path):
-        ext = os.path.splitext(path)[1].lower().lstrip(".")
-        return {"jpg": "jpeg", "jpeg": "jpeg", "png": "png"}.get(ext, "png")
-
-    orig_b64 = read_b64(original_path)
-    trans_b64 = read_b64(translated_path)
-
-    response = chat_create(
-        model="gemini-3.1-pro-preview",
-        messages=[{
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": (
-                        "你是漫画翻译质量审查员。\n\n"
-                        "第一张是日文原图，第二张是翻译后的中文图。\n"
-                        "请逐个检查翻译图中的每个气泡，判断是否合格。\n\n"
-                        "**只有以下情况才判不合格（false）：**\n"
-                        "1. 气泡内能清晰辨认出**整个或半个日文字符**（能读出是什么字/假名）\n"
-                        "2. 原日文和中文译文明显并排或叠加在一起，两种文字都很清晰\n"
-                        "3. 原文旁有清晰完整的装饰符号（大大的 ♡♪★）没擦掉\n"
-                        "4. 中文译文本身仍然是日文（翻译失败，没翻译成中文）\n\n"
-                        "**不算问题（必须忽略）：**\n"
-                        "- 擦除区域有轻微的灰色痕迹、模糊色块（JPEG 压缩的正常现象）\n"
-                        "- 中文笔画周围有细微的像素噪点\n"
-                        "- 气泡背景不是纯白色而是浅灰/浅粉（漫画原本就有底色）\n"
-                        "- 气泡外的音效字、时间标记（AM 0:30 等）\n"
-                        "- 人物/画面本身的细节、阴影\n\n"
-                        "**判定标准：能否清楚读出是什么日文字**——如果只是模糊痕迹但认不出是什么字，就不算问题。\n\n"
-                        "回复严格 JSON：\n"
-                        '{"passed": true/false, "issues": ["气泡位置: 具体问题（说明你看到了什么日文字）"]}\n'
-                        "严禁因为 JPEG 压缩痕迹而判不合格。"
-                    )
-                },
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/{get_mime(original_path)};base64,{orig_b64}"}
-                },
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/{get_mime(translated_path)};base64,{trans_b64}"}
-                }
-            ]
-        }],
-        temperature=0.1,
-        max_tokens=2000
-    )
-
-    raw = response.choices[0].message.content.strip()
-    finish_reason = response.choices[0].finish_reason
-
-    # 提取 JSON
-    json_match = re.search(r'\{.*\}', raw, re.DOTALL)
-    if json_match:
-        try:
-            result = json.loads(json_match.group())
-            return result.get("passed", True), result.get("issues", [])
-        except json.JSONDecodeError:
-            pass
-
-    # JSON 解析失败时，从文本内容判断
-    # 如果回复被截断且提到了问题，默认不通过
-    raw_lower = raw.lower()
-    if finish_reason == "length":
-        # 截断了，看已有内容是否提到问题
-        if any(kw in raw for kw in ["残留", "没擦", "重叠", "痕迹", "false", "issues"]):
-            return False, [f"审查回复被截断但提及问题: {raw[:200]}"]
-    if "passed" in raw_lower and "false" in raw_lower:
-        return False, [f"从文本判断不通过: {raw[:200]}"]
-
-    return True, []
+def validate_numbered_translations(result, n):
+    """校验 {"1": 译文, ...}：编号必须恰好是 1..n，不缺、不多。返回按编号排好的列表。"""
+    if not isinstance(result, dict):
+        raise GeminiError(f"翻译结果不是 JSON 对象: {type(result).__name__}")
+    expected = {str(i + 1) for i in range(n)}
+    got = set(result)
+    if got != expected:
+        missing = sorted(expected - got, key=int)
+        extra = sorted(got - expected)
+        raise GeminiError(f"编号不匹配：缺 {missing}，多 {extra}")
+    return [str(result[str(i + 1)] or "") for i in range(n)]
 
 
 # ── 主流程 ───────────────────────────────────────────────

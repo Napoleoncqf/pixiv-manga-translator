@@ -19,19 +19,24 @@ class FakeCredentials:
 
 
 class FakeResponse:
-    status_code = 200
+    def __init__(self, data=None, status_code=200):
+        self.status_code = status_code
+        self._data = data if data is not None else {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+        }
 
     def json(self):
-        return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+        return self._data
 
 
 class FakeClient:
-    def __init__(self):
+    def __init__(self, response=None):
         self.calls = []
+        self.response = response or FakeResponse()
 
     def post(self, model, payload, timeout):
         self.calls.append((model, payload, timeout))
-        return FakeResponse()
+        return self.response
 
 
 class VertexAuthTests(unittest.TestCase):
@@ -101,7 +106,7 @@ class VertexAuthTests(unittest.TestCase):
                 timeout=7,
             )
 
-        self.assertEqual(response.choices[0].message.content, "ok")
+        self.assertEqual(response, "ok")
         self.assertEqual(
             fake_client.calls[0],
             (
@@ -125,6 +130,66 @@ class VertexAuthTests(unittest.TestCase):
                 7,
             ),
         )
+
+
+def _call(response, **kwargs):
+    fake_client = FakeClient(response)
+    with patch.object(translate_manga, "build_vertex_client", return_value=fake_client):
+        result = translate_manga.chat_create(
+            model=kwargs.pop("model", "gemini-2.5-flash"),
+            messages=[{"role": "user", "content": "hi"}],
+            **kwargs,
+        )
+    return result, fake_client.calls[0][1]
+
+
+class GeminiResponseTests(unittest.TestCase):
+    def test_gemini3_uses_thinking_level_and_schema(self):
+        schema = {"type": "OBJECT", "properties": {"1": {"type": "STRING"}}}
+        _, payload = _call(None, model="gemini-3.1-pro-preview",
+                           response_schema=schema, thinking="high")
+        cfg = payload["generationConfig"]
+        self.assertEqual(cfg["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertEqual(cfg["responseMimeType"], "application/json")
+        self.assertEqual(cfg["responseSchema"], schema)
+
+    def test_block_reason_raises(self):
+        resp = FakeResponse({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}})
+        with self.assertRaisesRegex(translate_manga.GeminiError, "PROHIBITED_CONTENT"):
+            _call(resp)
+
+    def test_truncated_output_raises(self):
+        resp = FakeResponse({"candidates": [
+            {"content": {"parts": [{"text": '{"1": "半'}]}, "finishReason": "MAX_TOKENS"}]})
+        with self.assertRaisesRegex(translate_manga.GeminiError, "MAX_TOKENS"):
+            _call(resp)
+
+    def test_http_error_reports_status_only(self):
+        resp = FakeResponse({"error": {"status": "RESOURCE_EXHAUSTED",
+                                       "message": "details with key=secret"}}, status_code=429)
+        with self.assertRaises(translate_manga.GeminiError) as ctx:
+            _call(resp)
+        self.assertIn("RESOURCE_EXHAUSTED", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+
+    def test_thought_parts_are_dropped(self):
+        resp = FakeResponse({"candidates": [{"content": {"parts": [
+            {"text": "思考中", "thought": True}, {"text": "答案"}]}, "finishReason": "STOP"}]})
+        text, _ = _call(resp)
+        self.assertEqual(text, "答案")
+
+
+class NumberedTranslationTests(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(
+            translate_manga.validate_numbered_translations({"1": "甲", "2": None}, 2),
+            ["甲", ""])
+
+    def test_missing_or_extra_ids_raise(self):
+        with self.assertRaises(translate_manga.GeminiError):
+            translate_manga.validate_numbered_translations({"1": "甲"}, 2)
+        with self.assertRaises(translate_manga.GeminiError):
+            translate_manga.validate_numbered_translations({"1": "甲", "2": "乙", "3": "丙"}, 2)
 
 
 if __name__ == "__main__":
