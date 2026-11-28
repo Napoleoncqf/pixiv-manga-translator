@@ -3,7 +3,9 @@
 规则（理由见 Koharu Layout HighRes 模型卡的 Limitations）：
 - 翻译单元以 Koharu 的 text 实例为准（块级）。
 - onomatopoeia 落在气泡里按对白处理（短句「!」「で?」常被误判成音效）；气泡外的才算音效，跳过。
-- 同一处字同时被判成 text 和音效时，保留置信度高的那个；text 嵌套在更大的 text 里时并进大的。
+- 同一处字同时被判成 text 和音效时保留 text 单元，交给 Gemini 判类型（它判成 sfx 照样不翻）：
+  装饰字体的标题（如「〜上映中〜」）常被同时判成两类，音效分数还更高，按分数取舍会漏翻。
+- text 嵌套在更大的 text 里时并进大的。
 - CTD 把多行合成一个框，和 Koharu 不是一一对应，所以不做 IoU 配对；只有被 Koharu 文字/音效框
   覆盖不到 30% 的 CTD 框才作为补召回单元。CTD 的整页掩膜另外用作笔画级擦除掩膜。
 """
@@ -69,14 +71,8 @@ def _resolve(texts, sfxs):
             _merge_into(host, t)
         else:
             kept.append(t)
-    final_t, final_s = [], list(sfxs)
-    for t in kept:
-        rivals = [s for s in final_s if _overlaps(t, s)]
-        if rivals and max(s["score"] for s in rivals) > t["score"]:
-            continue  # 音效判定更可信，这块不翻译
-        final_s = [s for s in final_s if s not in rivals]
-        final_t.append(t)
-    return final_t, final_s
+    final_s = [s for s in sfxs if not any(_overlaps(t, s) for t in kept)]
+    return kept, final_s
 
 
 def reading_order(boxes):

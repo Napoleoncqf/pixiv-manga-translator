@@ -47,6 +47,16 @@ FALLBACK_FONTS = [
     os.path.join(FONTS_DIR, 'msyh.ttc'),            # 微软雅黑
     os.path.join(FONTS_DIR, 'msgothic.ttc'),        # MS Gothic（日文哥特体）
 ]
+# 上面几个字体仓库里没有附带；再按存在与否追加系统字体（不拷进仓库），
+# 让 ♪★♡ 这类主字体缺的符号有字可用
+FALLBACK_FONTS += [p for p in (
+    'C:/Windows/Fonts/seguisym.ttf',                # Segoe UI Symbol：♪★♡ 等符号
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/msgothic.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/System/Library/Fonts/Apple Symbols.ttf',
+) if os.path.exists(p)]
 
 # --- 特殊字符的字体路径（Pillow 回退用）---
 NOTOSANS_FONT_PATH = os.path.join(FONTS_DIR, 'NotoSans-Medium.ttf')

@@ -75,14 +75,13 @@ class BuildUnitsTests(unittest.TestCase):
         self.assertEqual(len(out["units"]), 1)
         self.assertEqual(out["units"][0]["box"], [10, 10, 60, 100])
 
-    def test_text_vs_sfx_keeps_higher_score(self):
+    def test_text_vs_sfx_keeps_text_for_gemini_to_decide(self):
+        # 音效分数更高也保留 text 单元（交给 Gemini 判类型），重复的音效判定去掉
         out = self.build([inst("text", [120, 10, 180, 60], 0.3),
-                          inst("onomatopoeia", [118, 8, 182, 62], 0.8)])
-        self.assertEqual(out["units"], [])
-        out = self.build([inst("text", [120, 10, 180, 60], 0.9),
-                          inst("onomatopoeia", [118, 8, 182, 62], 0.5)])
+                          inst("onomatopoeia", [118, 8, 182, 62], 0.8),
+                          inst("onomatopoeia", [120, 150, 180, 190], 0.8)])
         self.assertEqual(len(out["units"]), 1)
-        self.assertEqual(out["sfx"], [])
+        self.assertEqual([s["box"] for s in out["sfx"]], [[120, 150, 180, 190]])
 
     def test_ctd_recall_only_for_uncovered_boxes(self):
         ctd_mask = np.zeros(self.shape, dtype=bool)

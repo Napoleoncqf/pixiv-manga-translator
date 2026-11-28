@@ -179,18 +179,5 @@ class GeminiResponseTests(unittest.TestCase):
         self.assertEqual(text, "答案")
 
 
-class NumberedTranslationTests(unittest.TestCase):
-    def test_ok(self):
-        self.assertEqual(
-            translate_manga.validate_numbered_translations({"1": "甲", "2": None}, 2),
-            ["甲", ""])
-
-    def test_missing_or_extra_ids_raise(self):
-        with self.assertRaises(translate_manga.GeminiError):
-            translate_manga.validate_numbered_translations({"1": "甲"}, 2)
-        with self.assertRaises(translate_manga.GeminiError):
-            translate_manga.validate_numbered_translations({"1": "甲", "2": "乙", "3": "丙"}, 2)
-
-
 if __name__ == "__main__":
     unittest.main()

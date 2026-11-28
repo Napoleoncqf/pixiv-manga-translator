@@ -1,30 +1,37 @@
 """
-漫画翻译脚本 - 日文 → 中文
+漫画翻译嵌字 - 日文 → 中文
 
-完整管线：检测 → OCR → 颜色采样 → 过滤 → 翻译 → 修复 → 渲染 → 审查
-- 圆润可爱字体（站酷快乐体）
-- 保留原文颜色
-- 过滤音效字和浮动标注
-- 自动扩展窄检测框
-- Gemini 视觉审查：检测残留日文/未擦除符号，不合格自动标记
+每页流程：
+    Koharu 版面分割 + CTD 补召回 → 生成翻译单元（排好阅读顺序）
+    → 一次 Gemini 调用（编号整页图 + 每个单元放大图 + 术语表 + 前几页译文）翻译并查漏
+    → 结果校验后落盘 <页>.json → 分级擦除（纯色 / lama-manga）→ Saber 渲染
 
-使用方法:
-    1. 确保 Saber-Translator 后端运行中 (python app.py)
-    2. 在 .env 中配置 GEMINI_API_KEY
-    3. 运行: python translate_manga.py [输入目录] [输出目录]
-       默认: python translate_manga.py 3sisters 3sisters/translated
+使用方法（两个进程、两个 venv，见 README）:
+    1. 后端: SABER_HEADLESS=1 venv/Scripts/python app.py
+    2. 翻译: venv-pipeline/Scripts/python translate_manga.py <输入目录> [输出目录]
+       常用参数: --pages '*_p3*'  --force  --rerender
 """
-import requests
-import json
-import base64
-import os
-import sys
-import re
-import io
 import argparse
+import base64
+import fnmatch
+import io
+import json
+import os
+import re
+import sys
+import time
+
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+import requests
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
+
+from pipeline import store
+from pipeline.context import build_context_prompt, is_skip_word, load_series_config, previous_pages
+from pipeline.inpaint import analyze_units, erase_units
+from pipeline.masks import (box_area, box_intersection, box_union, clip_box, containment, crop,
+                            decode_png_mask_b64, erode, expand_box, inter_area, iou, mask_bbox)
+from pipeline.regions import bubble_of, build_units
 from vertex_auth import auth_configured, build_vertex_client
 
 # 加载 .env 配置
@@ -33,8 +40,8 @@ load_dotenv()
 API_BASE = os.getenv("TRANSLATE_API_BASE", "http://127.0.0.1:5000/api")
 MODEL = os.getenv("TRANSLATE_MODEL", "gemini-3.1-pro-preview")
 FONT = os.getenv("TRANSLATE_FONT", "src/app/static/fonts/ZhanKuKuaiLeTi.ttf")
-TARGET_LANG = os.getenv("TRANSLATE_TARGET_LANG", "Chinese")
-SOURCE_LANG = os.getenv("TRANSLATE_SOURCE_LANG", "japanese")
+
+STATS = {"gemini_calls": 0}
 
 # ── Vertex 调用（鉴权在 vertex_auth.py：有项目配置走 ADC，否则回退旧 key）──
 
@@ -86,6 +93,7 @@ def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
         gen_config["responseSchema"] = response_schema
     payload = {"contents": contents, "generationConfig": gen_config}
     client = build_vertex_client()
+    STATS["gemini_calls"] += 1
     r = client.post(model, payload, timeout=timeout or 300)
     try:
         data = r.json()
@@ -121,36 +129,6 @@ def gemini_json(response_schema, **kwargs):
 
 # ── 工具函数 ─────────────────────────────────────────────
 
-def extract_text_color(img_arr, x1, y1, x2, y2):
-    """从像素采样文字颜色：取气泡区域暗像素的中位色。"""
-    region = img_arr[y1:y2, x1:x2]
-    if region.size == 0:
-        return "#000000", None
-    gray = np.mean(region, axis=2)
-    text_mask = gray < 120
-    if text_mask.sum() < 10:
-        text_mask = gray < 160
-    if text_mask.sum() < 5:
-        return "#000000", None
-    text_pixels = region[text_mask]
-    r, g, b = (text_pixels[:, c].astype(float) for c in range(3))
-    max_c = np.maximum(np.maximum(r, g), b)
-    min_c = np.minimum(np.minimum(r, g), b)
-    sat = np.where(max_c > 0, (max_c - min_c) / max_c, 0)
-    colored_mask = sat > 0.10
-    pixels = text_pixels[colored_mask] if colored_mask.sum() > 10 else text_pixels
-    med = np.median(pixels, axis=0).astype(int)
-    return "#{:02x}{:02x}{:02x}".format(*med), tuple(int(x) for x in med)
-
-
-def img_to_b64(path):
-    with open(path, "rb") as f:
-        data = base64.b64encode(f.read()).decode()
-    ext = os.path.splitext(path)[1].lower().lstrip(".")
-    mime = {"jpg": "jpeg", "jpeg": "jpeg"}.get(ext, ext)
-    return f"data:image/{mime};base64,{data}"
-
-
 def b64_to_file(b64_str, path):
     if "," in b64_str:
         b64_str = b64_str.split(",", 1)[1]
@@ -158,303 +136,29 @@ def b64_to_file(b64_str, path):
         f.write(base64.b64decode(b64_str))
 
 
-# 角色分类标签（不翻译，保留原图）
-ROLE_LABEL_WORDS = {
-    "長女", "次女", "三女", "四女", "五女",
-    "長姉", "次姉", "三姉",
-    "長男", "次男", "三男",
-    "兄", "姉", "妹", "弟",
-    "お姉ちゃん", "お兄ちゃん",
-    # 简体/繁体中文（以防 OCR 识别成汉字）
-    "长女", "次女", "三女", "四女", "五女",
-    "长姐", "次姐", "三姐",
-}
-
-
-def is_bubble_text(coord, text):
-    """判断是否为气泡内对话文字。
-    过滤：无日文内容、极扁横条（时间戳）、明确的音效字特征、角色分类标签词、
-    大尺寸艺术字音效（每字平均占用 > 5000 px）。
-    """
-    x1, y1, x2, y2 = coord
-    w, h = x2 - x1, y2 - y1
-    if not re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]', text):
-        return False
-    # 极扁横条（时间戳/水印）
-    if w / max(h, 1) > 4 and h < 80:
-        return False
-    # 极窄且极短：只过滤宽 < 45px 且 ≤ 2 字符的明显音效字
-    if w < 45 and len(text) <= 2:
-        return False
-    # 角色分类标签词
-    cleaned = text.strip().strip("「」『』（）()[]【】").strip()
-    if cleaned in ROLE_LABEL_WORDS:
-        return False
-    # 大尺寸艺术字音效：OCR 文本很短（≤5 字）但 bbox 每字平均面积极大（>5000 px）
-    # 通常是手绘毛笔风格的 SFX，Vision 翻译结果不可靠，强行渲染会大面积遮挡画面
-    char_count = max(len(cleaned), 1)
-    area_per_char = (w * h) / char_count
-    if char_count <= 5 and area_per_char > 5000:
-        return False
-    return True
-
-
 def sanitize_translated_text(text):
-    """清理译文中会导致中文字体渲染乱码的字符。
+    """清理译文里会渲染出错的字符。
 
-    站酷快乐体等纯中文字体不包含日文长音符 ー、全角波浪线 ～、
-    装饰符号 ♡♪★ 等 —— 这些字符会被渲染成方块/豆腐字。
-    统一替换为 Unicode 兼容的等效符号或删除。
-    另外修复数字间被错用的中文全角句号（38。3 → 38.3）。
+    - 日文长音符 ー 在中文里不对，换成破折号；全角波浪线换成 ASCII（渲染器竖排时统一转竖排波浪线）。
+    - ♪★♡ 等符号保留：主字体缺这些字时渲染器会用系统回退字体（src/core/rendering.py 的 FALLBACK_FONTS）。
+    - 数字间被错用的中文句号、逗号改回 ASCII（38。3 → 38.3）。
+    - 去掉末尾不认识的垃圾符号。
     """
     if not text:
         return text
-    replacements = {
-        "ー": "—",    # 日文长音符 → em dash
-        "～": "~",    # 全角波浪线 → ASCII
-        "♡": "♥",    # 空心爱心 → 实心
-        "♪": "",
-        "♬": "",
-        "★": "",
-        "☆": "",
-    }
-    for old, new in replacements.items():
-        text = text.replace(old, new)
+    text = text.replace("ー", "—").replace("～", "~")
 
-    # 数字间的全角句号/逗号 → ASCII（38。3度 → 38.3度）
     text = re.sub(r'(\d)[。．](\d)', r'\1.\2', text)
     text = re.sub(r'(\d)，(\d)', r'\1,\2', text)
 
-    # 去掉尾部所有非字母数字/中文/常用标点的垃圾符号
     text = re.sub(
-        r'[^\w\u4e00-\u9fff\u3000-\u303f。，！？、：；""''「」『』（）—…·.,!?:;()\-~\s♥]+$',
+        "[^\\w一-鿿　-〿。，！？、：；“”‘’「」『』（）—…·.,!?:;()\\-~\\s♥♡♪♬★☆]+$",
         '', text
     )
     return text
 
 
-def paint_white_patches(clean_img_bytes, bubble_coords, bubble_polygons=None, shrink=4):
-    """在每个气泡内画白底（兜底方案，确保后续渲染时无残留）。
-
-    优先使用 polygon（CTD 检测的实际气泡轮廓）填充，能贴合椭圆/不规则气泡形状。
-    没有 polygon 的回退用 bbox 圆角矩形 + 内缩，避免遮挡气泡边线。
-
-    Args:
-        clean_img_bytes: PNG bytes
-        bubble_coords: [[x1,y1,x2,y2], ...]
-        bubble_polygons: [[[x,y], [x,y], ...], ...] 可选
-        shrink: 内缩像素，避免覆盖气泡边线（默认 4）
-    """
-    img = Image.open(io.BytesIO(clean_img_bytes)).convert("RGB")
-    draw = ImageDraw.Draw(img)
-    iw, ih = img.size
-    polygons = bubble_polygons or []
-
-    for i, c in enumerate(bubble_coords):
-        poly = polygons[i] if i < len(polygons) else None
-        if poly and len(poly) >= 3:
-            # 用 polygon 填充
-            try:
-                pts = [(int(p[0]), int(p[1])) for p in poly]
-                draw.polygon(pts, fill=(255, 255, 255))
-                continue
-            except (TypeError, IndexError):
-                pass
-
-        # 回退：bbox 内缩 + 圆角矩形
-        x1, y1, x2, y2 = c
-        px1 = max(0, int(x1) + shrink)
-        py1 = max(0, int(y1) + shrink)
-        px2 = min(iw, int(x2) - shrink)
-        py2 = min(ih, int(y2) - shrink)
-        if px2 <= px1 or py2 <= py1:
-            continue
-        radius = max(8, int(min(px2-px1, py2-py1) * 0.2))
-        try:
-            draw.rounded_rectangle([px1, py1, px2, py2], radius=radius, fill=(255, 255, 255))
-        except AttributeError:
-            draw.rectangle([px1, py1, px2, py2], fill=(255, 255, 255))
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def sample_bubble_bg_color(img_arr, coord, polygon=None):
-    """采样气泡的背景色（最亮的非文字像素中位色）。
-
-    用于替代硬编码的白底 —— 当气泡在粉色/彩色背景上时能融合进去。
-    对于常见的白色气泡仍然返回接近白色。
-    """
-    x1, y1, x2, y2 = [int(v) for v in coord]
-    h, w = img_arr.shape[:2]
-    x1 = max(0, x1)
-    y1 = max(0, y1)
-    x2 = min(w, x2)
-    y2 = min(h, y2)
-    if x2 <= x1 or y2 <= y1:
-        return (255, 255, 255)
-
-    region = img_arr[y1:y2, x1:x2]
-    gray = np.mean(region, axis=2)
-
-    # 取区域里亮度前 30% 的像素作为"背景候选"（排除文字笔画）
-    threshold = np.percentile(gray, 70)
-    bg_mask = gray >= threshold
-    if bg_mask.sum() < 20:
-        # 回退：直接取全体像素中位
-        bg_pixels = region.reshape(-1, 3)
-    else:
-        bg_pixels = region[bg_mask]
-
-    median = np.median(bg_pixels, axis=0).astype(int)
-    return tuple(int(x) for x in median)
-
-
-def expand_narrow_coords(coords, directions, img_w, img_h):
-    """竖排窄框扩展：宽度 < 130px 时左右扩展到至少 140px。"""
-    expanded = []
-    for i, c in enumerate(coords):
-        x1, y1, x2, y2 = c
-        w = x2 - x1
-        d = directions[i] if i < len(directions) else "v"
-        if d == "v" and w < 130:
-            target_w = max(140, int(w * 1.8))
-            pad = (target_w - w) // 2
-            x1 = max(0, x1 - pad)
-            x2 = min(img_w, x2 + pad)
-        expanded.append([x1, y1, x2, y2])
-    return expanded
-
-
-# ── Vision 漏检补充 ─────────────────────────────────────────
-
-def bbox_iou(a, b):
-    """计算两个 bbox 的 IoU"""
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    inter = (ix2 - ix1) * (iy2 - iy1)
-    area_a = (ax2 - ax1) * (ay2 - ay1)
-    area_b = (bx2 - bx1) * (by2 - by1)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
-
-
-def detect_missed_bubbles_via_vision(img_pil, existing_coords, max_dim=3500):
-    """用 Gemini Vision 查漏补缺，返回 CTD 遗漏的气泡 bbox 列表（原图坐标）。
-
-    使用高分辨率（3500px）以捕获密集小气泡和大号艺术字（スマホ禁止！等）。
-    """
-
-    img_w, img_h = img_pil.size
-    scale = min(max_dim / img_w, max_dim / img_h, 1.0)
-    if scale < 1.0:
-        thumb = img_pil.resize((int(img_w * scale), int(img_h * scale)))
-    else:
-        thumb = img_pil
-    tw, th = thumb.size
-
-    buf = io.BytesIO()
-    thumb.save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode()
-
-    existing_desc = ", ".join(
-        f"[{int(c[0]*scale)},{int(c[1]*scale)},{int(c[2]*scale)},{int(c[3]*scale)}]"
-        for c in existing_coords
-    ) or "（无）"
-
-    prompt = (
-        f"这是一张日文漫画，图片尺寸 {tw}x{th}。\n"
-        f"已检测到的文字区域 bbox（x1,y1,x2,y2）：{existing_desc}\n\n"
-        f"**任务**：地毯式扫描这张图，找出**所有**包含日文文字的区域。\n"
-        f"漫画常见漏检场景，请重点检查：\n\n"
-        f"1. **密集场景里的小气泡**：第三/四格的多人场景中常有 5-10 个小气泡密集排列，\n"
-        f"   每个只有 30-80 像素宽，但都需要单独检测。\n"
-        f"2. **角色头顶/嘴边的小独白**：小写「…?」「えっ」「ふー」这类小独白，宽度可能只有 40px。\n"
-        f"3. **画面背景里的旁白**：写在画面右侧/底部，无气泡边框的长段描述文字。\n"
-        f"4. **大号粗体艺术字**：「スマホ禁止！」「頑張れ！」这种独占一格的装饰性大字。\n"
-        f"5. **标题/章节名**：「長女」「次女」「三女」等角色标签（这些也要报告，由后续阶段决定如何处理）。\n"
-        f"6. **复杂多格漫画**：每一格都要扫描，不要跳过任何分镜。\n\n"
-        f"**不要包含**：\n"
-        f"- 纯拟声词（ドキ、ガタ、キャ 等）\n"
-        f"- 非文字的装饰符号\n"
-        f"- 时间戳 AM 0:30\n"
-        f"- 服装上的英文 Logo\n\n"
-        f"**关键要求**：\n"
-        f"- 已检测列表只是参考，新找到的区域只要与已有 bbox 重叠小于 30% 就要报告。\n"
-        f"- 宁可多报不要漏报。多报的代价低，漏报会导致原日文残留在最终图上。\n"
-        f"- 至少检查 3 遍才确认没有遗漏。\n\n"
-        f"输出严格 JSON 数组（坐标必须是整数且在图片范围内）：\n"
-        f"[[x1,y1,x2,y2], ...]\n"
-        f"只输出 JSON，不要加任何说明。"
-    )
-
-    def run_vision_detect(system_prompt):
-        try:
-            result = gemini_json(
-                {"type": "ARRAY", "items": {"type": "ARRAY", "items": {"type": "INTEGER"}}},
-                model=MODEL,
-                messages=[{"role": "user", "content": [
-                    {"type": "text", "text": system_prompt},
-                    {"type": "image_url",
-                     "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
-                ]}],
-                temperature=0.1,
-                max_tokens=8000,
-                timeout=180
-            )
-            out = []
-            for c in result:
-                if isinstance(c, list) and len(c) == 4:
-                    out.append([
-                        max(0, int(c[0] / scale)),
-                        max(0, int(c[1] / scale)),
-                        min(img_w, int(c[2] / scale)),
-                        min(img_h, int(c[3] / scale)),
-                    ])
-            return out
-        except Exception as e:
-            print(f"  ⚠ Vision detection call failed: {e}")
-            return []
-
-    # 主扫描
-    missed = run_vision_detect(prompt)
-
-    # 专检：大号装饰艺术字（CTD 常常漏）
-    art_prompt = (
-        f"这是一张日文漫画，图片尺寸 {tw}x{th}。\n"
-        f"请**只扫描大号装饰性艺术字 / 粗体标题 / 风格化书法字**，比如：\n"
-        f"- 竖排或横排的大号日文，独占画面一块区域\n"
-        f"- 带有墨水/毛笔风格的粗体字\n"
-        f"- 占整个分格 10% 面积以上的装饰文字\n"
-        f"- 典型例子：「スマホ禁止！」「頑張れ！」「お疲れ！」「はやく！」「だめ！」\n"
-        f"- 这些字常常画得很大、很粗、很醒目，但 CTD 检测器容易漏掉\n\n"
-        f"**不要包含**：\n"
-        f"- 普通对话气泡内的文字\n"
-        f"- 小号拟声词（ドキ、ガタ 等）\n"
-        f"- 服装 Logo\n\n"
-        f"返回严格 JSON 数组（坐标必须整数）：\n"
-        f"[[x1,y1,x2,y2], ...]\n"
-        f"没有找到就返回 []。只输出 JSON，不要加任何说明。"
-    )
-    art_regions = run_vision_detect(art_prompt)
-
-    # 合并去重
-    all_missed = []
-    seen = []
-    for c in missed + art_regions:
-        if any(bbox_iou(c, s) > 0.3 for s in seen):
-            continue
-        all_missed.append(c)
-        seen.append(c)
-    return all_missed
-
-
-# ── Gemini 视觉翻译（B 方案：直接从气泡截图翻译，绕过 MangaOCR）─────────
+# ── 编号整页图与放大图 ─────────────────────────────────────
 
 def _get_annotation_font(size=40):
     """找一个能渲染编号的字体"""
@@ -524,433 +228,545 @@ def _crop_bubble(img_arr, coord, pad_ratio=0.12, min_pad=15):
     return img_arr[cy1:cy2, cx1:cx2]
 
 
-def translate_bubbles_via_vision(img_arr, coords, max_retries=2):
-    """双输入 Vision 翻译：
-    1) 整页带编号标注（提供全局场景上下文）
-    2) 每个气泡的放大 crop（提供文字细节）
+# ── 本地模型（运行在 venv-pipeline）────────────────────────
 
-    这样 Gemini 既能看清数字/温度/卡牌等场景含义，也能读清笔画细节。
-    """
+_MODELS = {}
 
-    if not coords:
-        return []
 
-    # 1) 整页标注图
-    page_bytes, _ = _make_annotated_page(img_arr, coords)
-    page_b64 = base64.b64encode(page_bytes).decode()
+def get_layout():
+    if "layout" not in _MODELS:
+        from pipeline.layout import KoharuLayout
+        _MODELS["layout"] = KoharuLayout().load()
+    return _MODELS["layout"]
 
-    # 2) 每个气泡的 crop
-    crops_b64 = []
-    for c in coords:
-        crop = _crop_bubble(img_arr, c)
-        pil = Image.fromarray(crop)
-        buf = io.BytesIO()
-        pil.save(buf, format="PNG")
-        crops_b64.append(base64.b64encode(buf.getvalue()).decode())
 
-    prompt_text = (
-        f"这是一张日文漫画页。\n"
-        f"第一张图是**整页缩略图**，我用红色数字 1 到 {len(coords)} 标注了每个需要翻译的气泡/文字区域。\n"
-        f"后面跟着 {len(coords)} 张**放大的气泡截图**，按编号顺序排列。\n\n"
-        f"请结合**整页场景**和**每张放大图**，为每个编号给出准确的中文翻译。\n\n"
-        f"**特别重要**：\n"
-        f"- **每个编号对应一个独立的气泡/文字区域**，互不混合。即使两个气泡在画面上靠得很近，\n"
-        f"  也要严格只翻译当前编号方框内的内容，不要把旁边其他编号的文字带进来。\n"
-        f"- **角色分类标签词**（如「長女」「次女」「三女」「お姉ちゃん」等单独出现的标签）\n"
-        f"  对应的编号请只输出该词的中文（如「长女」「次女」「三女」），不要把它附加到\n"
-        f"  其他气泡的翻译里。\n"
-        f"- 数字、温度、时间、度数要先看整页场景（例如温度计显示、扑克牌点数、倒计时等），\n"
-        f"  再确认字面内容，不要猜。例如气泡里的「37.3度」不能翻成「3度3分」。\n"
-        f"- **数字中的小数点必须用 ASCII 点（.），不要用中文句号（。）**。\n"
-        f"  正确：38.3度 / 错误：38。3度。\n"
-        f"- 拟声词/叹词翻译成中文习惯的（うわあ→呜哇，きゃあ→呀，えっ→咦）。\n"
-        f"- 不要保留日文长音符 ー，不要保留任何日文标点。\n"
-        f"- 不要添加注释、括号说明、原文标注。\n"
-        f"- 实在看不清的气泡返回空字符串 \"\"。\n"
-        f"- 对人物设定/简介类的长段描述，完整翻译为一段连贯的中文，不要分段。\n\n"
-        f"**输出格式**：严格 JSON 对象，键是编号字符串，值是中文翻译：\n"
-        f'{{"1": "中文1", "2": "中文2", ..., "{len(coords)}": "中文{len(coords)}"}}\n'
-        f"必须包含全部 {len(coords)} 个编号。只输出 JSON，不要加任何其他内容。"
+def get_lama():
+    if "lama" not in _MODELS:
+        from pipeline.inpaint import LamaManga
+        _MODELS["lama"] = LamaManga().load()
+    return _MODELS["lama"]
+
+
+def run_ctd(img_b64, shape):
+    """Saber 后端的 CTD：返回 (框列表, 原图尺寸 bool 文字掩膜)。只用于补召回和笔画级擦除。"""
+    det = requests.post(f"{API_BASE}/parallel/detect",
+                        json={"image": img_b64, "detector_type": "ctd"}, timeout=120).json()
+    if not det.get("success"):
+        raise RuntimeError(f"CTD 检测失败: {det.get('error')}")
+    boxes = [[int(v) for v in c] for c in det.get("bubble_coords", [])]
+    return boxes, decode_png_mask_b64(det.get("raw_mask"), shape)
+
+
+# ── Gemini 整页翻译（编号整页图 + 每个单元放大图，一次调用顺带查漏）──────
+
+TRANSLATE_TYPES = ("dialogue", "narration", "thought")
+UNIT_TYPES = ["dialogue", "narration", "thought", "sfx", "label", "non_japanese", "unreadable"]
+
+PAGE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "regions": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {
+                "id": {"type": "INTEGER"},
+                "source": {"type": "STRING"},
+                "translation": {"type": "STRING"},
+                "type": {"type": "STRING", "enum": UNIT_TYPES},
+            },
+            "required": ["id", "source", "translation", "type"],
+        }},
+        "missed": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {
+                "box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                "text": {"type": "STRING"},
+            },
+            "required": ["box_2d"],
+        }},
+        "glossary_additions": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {"source": {"type": "STRING"}, "target": {"type": "STRING"}},
+            "required": ["source", "target"],
+        }},
+    },
+    "required": ["regions", "missed", "glossary_additions"],
+}
+
+
+def validate_page_result(result, n):
+    """regions 的编号必须恰好是 1..n，不缺、不重、不越界，类型合法。返回按编号排好的列表。"""
+    if not isinstance(result, dict) or not isinstance(result.get("regions"), list):
+        raise GeminiError("翻译结果缺少 regions")
+    by_id = {}
+    for r in result["regions"]:
+        rid = r.get("id") if isinstance(r, dict) else None
+        if not isinstance(rid, int) or not 1 <= rid <= n:
+            raise GeminiError(f"编号越界: {rid}")
+        if rid in by_id:
+            raise GeminiError(f"编号重复: {rid}")
+        if r.get("type") not in UNIT_TYPES:
+            raise GeminiError(f"编号 {rid} 类型不合法: {r.get('type')}")
+        by_id[rid] = r
+    missing = [i for i in range(1, n + 1) if i not in by_id]
+    if missing:
+        raise GeminiError(f"缺编号: {missing}")
+    return [by_id[i] for i in range(1, n + 1)]
+
+
+def _page_prompt(units, colors, context_text, ask_missed):
+    n = len(units)
+    unit_lines = []
+    bubble_members = {}
+    for i, u in enumerate(units, 1):
+        if u.get("bubble") is not None:
+            bubble_members.setdefault(u["bubble"], []).append(i)
+    for i, u in enumerate(units, 1):
+        if u.get("bubble") is None:
+            where = "气泡外（写在画面上）"
+        else:
+            mates = bubble_members[u["bubble"]]
+            where = "气泡内" + (f"（与编号 {'、'.join(map(str, mates))} 同一个气泡，按编号顺序连起来读）"
+                               if len(mates) > 1 else "")
+        unit_lines.append(f"- 编号 {i}：{where}，文字颜色 {colors.get(u['id'], '未知')}")
+    missed_rule = (
+        "- **查漏**：如果整页上还有包含日文、需要翻译、但没有被红框标注的文字（对白、旁白、心声、标题；"
+        "不含拟声词音效字、角色名牌、非日文），在 missed 里给出它的框 box_2d=[ymin, xmin, ymax, xmax]，"
+        "坐标按第一张整页图归一化到 0-1000，并附上原文 text。没有就返回空数组。\n"
+        if ask_missed else "- missed 返回空数组。\n")
+    context_block = f"{context_text}\n\n" if context_text else ""
+    return (
+        f"{context_block}"
+        f"这是一张日文漫画页。第一张图是整页图，我用红框和红色数字 1 到 {n} 标注了每个文字区域；"
+        f"后面跟着 {n} 张按编号排列的放大截图。\n"
+        f"各编号的位置与文字颜色（颜色相同的台词通常是同一个人说的）：\n"
+        + "\n".join(unit_lines) + "\n\n"
+        "请结合整页场景、前文和每张放大图，为每个编号输出：\n"
+        "- source：原文逐字转写。\n"
+        "- translation：中文译文。\n"
+        "- type：dialogue=对白；narration=旁白、说明文字、标题、人物简介；thought=心声、独白；"
+        "sfx=拟声词、音效字；label=角色名牌或分类标签（如「長女」「次女」）；"
+        "non_japanese=非日文（英文 Logo、AM 0:30 之类的时间、页码）；unreadable=实在看不清。"
+        "sfx / label / non_japanese / unreadable 的 translation 填空字符串，它们会保留原图。\n\n"
+        "**要求**：\n"
+        "- 每个编号只翻译它自己方框里的字，靠得再近也不要混进别的编号的内容。\n"
+        "- 数字、温度、时间要先看整页场景（体温计、扑克牌、倒计时等）再确认，不要猜；"
+        "小数点用 ASCII 的 .（38.3度，不写 38。3度）。\n"
+        "- 对白里的叹词用中文习惯说法（うわあ→呜哇，きゃあ→呀，えっ→咦）。\n"
+        "- 标点：保留原文的语气标点并换成中文标点（，。！？……～），例如「いつまで寝てんの？」→「要睡到什么时候？」；"
+        "不要用空格代替标点，不要日文长音符 ー。\n"
+        "- 同一个气泡被拆成几个编号时（中间夹着头像、注音之类），各编号翻译自己那一段，"
+        "但按顺序连起来必须是一句通顺的中文。注音假名（小字读音）不用单独翻译。\n"
+        "- 不加注释、括号说明或原文。\n"
+        "- 人物设定、简介类长段落译成一段连贯中文，不分段。\n"
+        "- 人名、称呼、术语沿用上面的术语表和前文。\n"
+        f"{missed_rule}"
+        "- glossary_additions：本页新出现的人名、称呼、专有名词及你采用的译法（术语表里已有的不用重复）。\n"
     )
 
-    content = [
-        {"type": "text", "text": prompt_text},
-        {"type": "text", "text": "【整页缩略图（红色数字为气泡编号）】"},
-        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{page_b64}"}},
-    ]
-    for i, b64 in enumerate(crops_b64):
-        content.append({"type": "text", "text": f"【气泡 {i+1} 的放大图】"})
-        content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
 
-    keys = [str(i + 1) for i in range(len(coords))]
-    schema = {
-        "type": "OBJECT",
-        "properties": {k: {"type": "STRING"} for k in keys},
-        "required": keys,
-    }
+def translate_units(img_arr, units, colors, context_text, ask_missed=True, max_retries=2):
+    """一次 Gemini 调用翻译整页的单元。返回 (按单元顺序的结果列表, missed, glossary_additions)。"""
+    page_bytes, _ = _make_annotated_page(img_arr, [u["box"] for u in units], max_dim=2400)
+    content = [
+        {"type": "text", "text": _page_prompt(units, colors, context_text, ask_missed)},
+        {"type": "text", "text": "【整页图（红色数字为编号）】"},
+        {"type": "image_url", "image_url": {
+            "url": "data:image/png;base64," + base64.b64encode(page_bytes).decode()}},
+    ]
+    for i, u in enumerate(units, 1):
+        buf = io.BytesIO()
+        Image.fromarray(_crop_bubble(img_arr, u["box"])).save(buf, format="PNG")
+        content.append({"type": "text", "text": f"【编号 {i} 的放大图】"})
+        content.append({"type": "image_url", "image_url": {
+            "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}})
+
     last_error = None
     for attempt in range(max_retries):
         try:
             result = gemini_json(
-                schema,
+                PAGE_SCHEMA,
                 model=MODEL,
                 messages=[{"role": "user", "content": content}],
                 temperature=0.1,
-                max_tokens=16000,  # 思考 token 也计入上限，给足输出余量
+                max_tokens=32000,  # 思考 token 也计入上限，给足输出余量
                 thinking="high",
-                timeout=300
+                timeout=300,
             )
-            return validate_numbered_translations(result, len(coords))
+            regions = validate_page_result(result, len(units))
+            return regions, result.get("missed") or [], result.get("glossary_additions") or []
         except GeminiError as e:
             last_error = e
-            print(f"     ⚠ Gemini Vision 翻译尝试 {attempt+1}/{max_retries} 失败: {e}")
-
-    # 不再静默回退成空译文：整页失败，交给 main 记入失败列表，不输出图
-    raise GeminiError(f"Vision 翻译 {max_retries} 次都失败: {last_error}")
+            print(f"     ⚠ Gemini 翻译尝试 {attempt + 1}/{max_retries} 失败: {e}")
+    raise GeminiError(f"Gemini 翻译 {max_retries} 次都失败: {last_error}")
 
 
-def validate_numbered_translations(result, n):
-    """校验 {"1": 译文, ...}：编号必须恰好是 1..n，不缺、不多。返回按编号排好的列表。"""
-    if not isinstance(result, dict):
-        raise GeminiError(f"翻译结果不是 JSON 对象: {type(result).__name__}")
-    expected = {str(i + 1) for i in range(n)}
-    got = set(result)
-    if got != expected:
-        missing = sorted(expected - got, key=int)
-        extra = sorted(got - expected)
-        raise GeminiError(f"编号不匹配：缺 {missing}，多 {extra}")
-    return [str(result[str(i + 1)] or "") for i in range(n)]
+def _apply_translation(unit, region, skip_words):
+    unit["source"] = str(region.get("source") or "")
+    unit["translation"] = sanitize_translated_text(str(region.get("translation") or "")).strip()
+    unit["type"] = region.get("type")
+    if is_skip_word(unit["source"], skip_words) or is_skip_word(unit["translation"], skip_words):
+        unit["type"] = "label"  # 角色分类标签保留原图
+
+
+def should_render(unit):
+    return unit.get("type") in TRANSLATE_TYPES and bool((unit.get("translation") or "").strip())
+
+
+def _touches(a, b, ratio=0.2):
+    """两个框的交集占较小那个框的面积不少于 ratio。"""
+    small = min(box_area(a), box_area(b))
+    return small > 0 and inter_area(a, b) >= ratio * small
+
+
+def units_from_missed(missed, img_arr, units, sfx, bubbles, ctd_mask):
+    """Gemini 报告的漏检框 → 新单元。
+
+    框只是定位：先找整页检测里与框重叠的音效实例，再在框周围裁块重跑 Koharu，最后看 CTD 掩膜，
+    拿到可靠的文字掩膜才建单元；拿不到就保留原图，记进 needs_review。
+    """
+    h, w = img_arr.shape[:2]
+    new_units, review, used_sfx = [], [], []
+    for item in missed:
+        b2 = item.get("box_2d") or []
+        if len(b2) != 4:
+            continue
+        ymin, xmin, ymax, xmax = b2
+        box = clip_box([xmin / 1000 * w, ymin / 1000 * h, xmax / 1000 * w, ymax / 1000 * h], w, h)
+        if box[2] - box[0] < 6 or box[3] - box[1] < 6:
+            continue
+        if any(containment(box, u["box"]) > 0.5 or iou(box, u["box"]) > 0.3
+               for u in units + new_units):
+            continue
+        # 1) 整页检测里被判成音效、但 Gemini 认为是要翻译的字：直接用那个实例（掩膜准）
+        promoted = [s for s in sfx if s not in used_sfx and _touches(s["box"], box)]
+        if promoted:
+            used_sfx.extend(promoted)
+            hits, win = promoted, [0, 0, w, h]
+        else:
+            # 2) 在框周围裁一块重跑 Koharu（Gemini 的框常常偏、只框住一部分，窗口放宽）
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            pad = max(bw, bh) // 2 + 32
+            win = expand_box(box, pad, pad, w, h)
+            local_box = [box[0] - win[0], box[1] - win[1], box[2] - win[0], box[3] - win[1]]
+            hits = [inst for inst in get_layout().detect(np.ascontiguousarray(crop(img_arr, win)))
+                    if inst["cls"] in ("text", "onomatopoeia") and _touches(inst["box"], local_box)]
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if hits:
+            ub = hits[0]["box"]
+            for inst in hits[1:]:
+                ub = box_union(ub, inst["box"])
+            local_mask = np.zeros((win[3] - win[1], win[2] - win[0]), dtype=bool)
+            for inst in hits:
+                x1, y1, x2, y2 = inst["box"]
+                local_mask[y1:y2, x1:x2] |= inst["mask"]
+            ubox = [ub[0] + win[0], ub[1] + win[1], ub[2] + win[0], ub[3] + win[1]]
+            umask = crop(local_mask, ub).copy()
+        elif crop(ctd_mask, box).sum() >= 0.03 * bw * bh:
+            ubox, umask = box, crop(ctd_mask, box).copy()
+        else:
+            review.append({"box": box, "text": item.get("text", ""), "reason": "找不到可靠的文字掩膜"})
+            continue
+        bubble, _ = bubble_of(ubox, umask, bubbles)
+        new_units.append({"cls": "text", "box": ubox, "mask": umask, "score": 0.0,
+                          "bubble": bubble, "panel": None, "origin": "vision",
+                          "stroke": crop(ctd_mask, ubox).copy()})
+    return new_units, review
+
+
+def translate_stage(img_arr, img_b64, page, cfg, prev_pages):
+    """检测 → 生成单元 → Gemini 翻译（含查漏）。结果写进 page（未序列化的单元在 page["_units"]）。"""
+    shape = img_arr.shape[:2]
+    print("  [检测] Koharu 分割 + CTD ...")
+    instances = get_layout().detect(img_arr)
+    ctd_boxes, ctd_mask = run_ctd(img_b64, shape)
+    n_text = sum(1 for i in instances if i["cls"] in ("text", "onomatopoeia"))
+    if n_text and not ctd_boxes:
+        print("  ⚠ Koharu 找到文字但 CTD 返回 0 个框（CTD 可能出错，补召回失效）")
+    layout = build_units(instances, ctd_boxes, ctd_mask, shape)
+    units, bubbles, sfx = layout["units"], layout["bubbles"], layout["sfx"]
+    by_origin = {}
+    for u in units:
+        by_origin[u["origin"]] = by_origin.get(u["origin"], 0) + 1
+    print(f"  单元 {len(units)} 个 {by_origin}，气泡 {len(bubbles)}，音效 {len(sfx)}")
+    page.update(bubbles=bubbles, sfx=[s["box"] for s in sfx], needs_review=[],
+                glossary_additions=[], context_pages=[s for s, _ in prev_pages])
+    if not units:
+        page["status"] = store.NO_TEXT
+        page["_units"] = []
+        return page
+
+    context_text = build_context_prompt(cfg, prev_pages)
+    colors = {k: v["color"] for k, v in analyze_units(img_arr, units, bubbles).items()}
+    print(f"  [翻译] {MODEL}，{len(units)} 个单元 ...")
+    regions, missed, additions = translate_units(img_arr, units, colors, context_text, ask_missed=True)
+    for u, r in zip(units, regions):
+        _apply_translation(u, r, cfg["skip_words"])
+
+    if missed:
+        new_units, review = units_from_missed(missed, img_arr, units, sfx, bubbles, ctd_mask)
+        page["needs_review"] = review
+        print(f"  [查漏] Gemini 报告 {len(missed)} 处，新建单元 {len(new_units)}，待复核 {len(review)}")
+        if new_units:
+            for k, u in enumerate(new_units, len(units) + 1):
+                u["id"] = k
+            all_colors = analyze_units(img_arr, units + new_units, bubbles)
+            colors2 = {u["id"]: all_colors[u["id"]]["color"] for u in new_units}
+            regions2, _, additions2 = translate_units(img_arr, new_units, colors2, context_text,
+                                                      ask_missed=False)
+            for u, r in zip(new_units, regions2):
+                _apply_translation(u, r, cfg["skip_words"])
+            units = units + new_units
+            additions = list(additions) + list(additions2)
+
+    page["glossary_additions"] = [{"source": str(g.get("source", "")), "target": str(g.get("target", ""))}
+                                  for g in additions if g.get("source") and g.get("target")]
+    page["status"] = store.TRANSLATED
+    page["_units"] = units
+    for u in units:
+        mark = "→" if should_render(u) else "⊘"
+        print(f"   {mark} [{u['id']}] {u['type']}: {u['source'][:30]} => {u['translation'][:30]}")
+    return page
+
+
+# ── 排版与渲染 ─────────────────────────────────────────────
+
+def layout_box(unit, bubbles, sole_in_bubble):
+    """排版框。独占一个气泡时用气泡内部（日文竖排的字框太窄，中文放进整个气泡字号才上得去）。"""
+    box = unit["box"]
+    if unit.get("bubble") is None or not sole_in_bubble:
+        return list(box)
+    b = bubbles[unit["bubble"]]
+    bx = b["box"]
+    r = int(0.1 * min(bx[2] - bx[0], bx[3] - bx[1]))
+    body = mask_bbox(erode(b["mask"], r)) if r > 0 else None  # 腐蚀掉气泡尾巴
+    if body is None:
+        body = [0, 0, bx[2] - bx[0], bx[3] - bx[1]]
+    body = [body[0] + bx[0], body[1] + bx[1], body[2] + bx[0], body[3] + bx[1]]
+    sx, sy = int(0.12 * (body[2] - body[0])), int(0.12 * (body[3] - body[1]))
+    inner = [body[0] + sx, body[1] + sy, body[2] - sx, body[3] - sy]
+    if inner[2] <= inner[0] or inner[3] <= inner[1]:
+        return list(box)
+    return box_intersection(box_union(inner, box), bx)
+
+
+def choose_direction(text, render_box, unit_box):
+    """漫画中文默认竖排；含数字、单字、只有 ？！（如「？？？」）、横扁标题、横宽框才横排。
+
+    只有 ？！ 时竖排，Saber 会把 3 个以上连续的 ？！ 整体旋转 90 度；横排在窄框里逐行排反而是竖直一列。
+    省略号不在此列（竖排的 ︙ 更自然）。
+    """
+    bw, bh = render_box[2] - render_box[0], render_box[3] - render_box[1]
+    obw, obh = unit_box[2] - unit_box[0], unit_box[3] - unit_box[1]
+    if re.search(r"\d", text) or len(text) == 1 or re.fullmatch(r"[？！?!]+", text):
+        return "horizontal"
+    if obw > obh * 1.3 and obh < 150:
+        return "horizontal"
+    if bw > bh * 1.5:
+        return "horizontal"
+    return "vertical"
+
+
+def _luma(hex_color):
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def render_stage(img_arr, units, bubbles, out_path):
+    """分级擦除 → Saber 渲染 → 写 PNG。返回实际渲染的单元数。"""
+    h, w = img_arr.shape[:2]
+    todo = [u for u in units if should_render(u)]
+    if not todo:
+        return 0
+    analysis = analyze_units(img_arr, units, bubbles)
+    clean, info = erase_units(img_arr, units, bubbles, get_lama(), analysis,
+                              only_ids={u["id"] for u in todo})
+    for u in units:
+        if u["id"] in info:
+            u.update(info[u["id"]])
+    per_bubble = {}
+    for u in todo:
+        if u.get("bubble") is not None:
+            per_bubble[u["bubble"]] = per_bubble.get(u["bubble"], 0) + 1
+
+    states = []
+    for u in todo:
+        rb = layout_box(u, bubbles, per_bubble.get(u.get("bubble"), 0) == 1)
+        free = u.get("bubble") is None
+        ub = u["box"]
+        if free and (ub[2] - ub[0]) > (ub[3] - ub[1]) * 1.3 and (ub[3] - ub[1]) < 150:
+            extra = (ub[3] - ub[1]) // 2  # 横扁标题：高度扩一倍，自动字号才给得大
+            rb = [rb[0], max(0, rb[1] - extra), rb[2], min(h, rb[3] + extra)]
+        direction = choose_direction(u["translation"], rb, ub)
+        u["direction"] = direction
+        color = u.get("color") or "#000000"
+        # 只有背景复杂（走了 LaMa）的字才加描边和背景拉开；纯色底上加描边反而显脏
+        stroke = u.get("clean") == "lama"
+        states.append({
+            "originalText": u.get("source", ""),
+            "translatedText": u["translation"],
+            "textboxText": "",
+            "coords": rb,
+            "polygon": [],
+            "fontSize": 28,
+            "fontFamily": FONT,
+            "textDirection": direction,
+            "autoTextDirection": direction,
+            "textColor": color,
+            "fillColor": "#FFFFFF",
+            "rotationAngle": 0,
+            "position": {"x": 0, "y": 0},
+            "strokeEnabled": stroke,
+            "strokeColor": "#FFFFFF" if _luma(color) < 128 else "#000000",
+            "strokeWidth": 3 if stroke else 0,
+            "inpaintMethod": "solid",
+            "autoFgColor": None,
+            "autoBgColor": None,
+        })
+
+    buf = io.BytesIO()
+    Image.fromarray(clean).save(buf, format="PNG")
+    render = requests.post(f"{API_BASE}/parallel/render", json={
+        "clean_image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),
+        "bubble_states": states,
+        "fontSize": 28,
+        "fontFamily": FONT,
+        "textDirection": "vertical",
+        "textColor": "#000000",
+        "strokeEnabled": False,
+        "strokeColor": "#FFFFFF",
+        "strokeWidth": 0,
+        "autoFontSize": True,
+        "use_individual_styles": True,
+    }, timeout=180).json()
+    if not render.get("success"):
+        raise RuntimeError(f"渲染失败: {render.get('error')}")
+    tmp = out_path + ".tmp.png"
+    b64_to_file(render["final_image"], tmp)
+    os.replace(tmp, out_path)
+    return len(todo)
 
 
 # ── 主流程 ───────────────────────────────────────────────
 
-def translate_image(img_path, output_dir):
+def _serialize(page):
+    out = {k: v for k, v in page.items() if not k.startswith("_") and k != "bubbles"}
+    out["bubbles"] = store.dump_bubbles(page.get("bubbles") or [])
+    out["units"] = store.dump_units(page.get("_units") or [])
+    return out
+
+
+def process_page(img_path, output_dir, stems, cfg, force=False, rerender=False):
+    """处理一页，返回最终状态。异常向上抛（main 记入失败）。"""
     name = os.path.basename(img_path)
-    print(f"\n{'='*60}")
-    print(f"Processing: {name}")
-    print(f"{'='*60}")
+    stem = os.path.splitext(name)[0]
+    jp, pp = store.json_path(output_dir, stem), store.png_path(output_dir, stem)
+    src_hash = store.file_sha256(img_path)
+    page = store.load_page(jp)
+    action = store.resume_action(page, src_hash, os.path.exists(pp), force, rerender)
+    if action == store.SKIP:
+        status = page.get("status") if page else "无中间结果"
+        print(f"  跳过（{status}）")
+        return status
 
     with open(img_path, "rb") as f:
         raw = f.read()
-    img_pil = Image.open(io.BytesIO(raw)).convert("RGB")
-    img_arr = np.array(img_pil)
-    img_w, img_h = img_pil.size
-    ext = os.path.splitext(name)[1].lower().lstrip(".")
-    mime = {"jpg": "jpeg", "jpeg": "jpeg"}.get(ext, ext)
-    img_b64 = f"data:image/{mime};base64," + base64.b64encode(raw).decode()
+    img_arr = np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
+    h, w = img_arr.shape[:2]
 
-    # Step 1: CTD 检测
-    print("[1/6] Detecting...")
-    det = requests.post(f"{API_BASE}/parallel/detect",
-        json={"image": img_b64, "detector_type": "ctd"}, timeout=120).json()
-    if not det.get("success"):
-        print(f"  FAILED: {det.get('error')}"); return
-    ctd_coords = list(det["bubble_coords"])
-    ctd_polygons = list(det.get("bubble_polygons", []))
-    ctd_directions = list(det.get("auto_directions", []))
-    raw_mask = det.get("raw_mask")
-    print(f"  CTD detected: {len(ctd_coords)} regions")
-
-    # Step 2: OCR CTD 的结果（用于过滤 SFX / 非日文）
-    print("[2/6] OCR CTD regions...")
-    if ctd_coords:
-        ocr = requests.post(f"{API_BASE}/parallel/ocr",
-            json={"image": img_b64, "bubble_coords": ctd_coords, "source_language": SOURCE_LANG},
-            timeout=120).json()
-        if not ocr.get("success"):
-            print(f"  FAILED: {ocr.get('error')}"); return
-        ctd_texts = ocr.get("original_texts", [])
-    else:
-        ctd_texts = []
-    while len(ctd_texts) < len(ctd_coords):
-        ctd_texts.append("")
-
-    # Vision 查漏补缺（基于已过滤的 CTD 结果，避免重复报告 SFX）
-    ctd_valid_coords = [ctd_coords[i] for i in range(len(ctd_coords))
-                        if is_bubble_text(ctd_coords[i], ctd_texts[i])]
-    print("  Vision supplementary detection...")
-    missed = detect_missed_bubbles_via_vision(img_pil, ctd_valid_coords)
-
-    # 合并：CTD 原始 + Vision 新加
-    all_coords = list(ctd_coords)
-    all_polygons = list(ctd_polygons)
-    all_directions = list(ctd_directions)
-    all_texts = list(ctd_texts)
-
-    # 先去重
-    new_missed = [mc for mc in missed
-                  if not any(bbox_iou(mc, c) > 0.25 for c in all_coords)]
-    # 给新加的区域跑一次 OCR，方便后续过滤标签词
-    if new_missed:
+    if action == store.TRANSLATE:
+        ext = os.path.splitext(name)[1].lower().lstrip(".")
+        mime = {"jpg": "jpeg", "jpeg": "jpeg"}.get(ext, ext)
+        img_b64 = f"data:image/{mime};base64," + base64.b64encode(raw).decode()
+        fresh = {"version": store.VERSION, "source": name, "sha256": src_hash,
+                 "size": [h, w], "model": MODEL}
+        prev = previous_pages(output_dir, stems, stem)
         try:
-            ocr2 = requests.post(f"{API_BASE}/parallel/ocr",
-                json={"image": img_b64, "bubble_coords": new_missed, "source_language": SOURCE_LANG},
-                timeout=120).json()
-            new_texts = ocr2.get("original_texts", []) if ocr2.get("success") else []
-        except Exception:
-            new_texts = []
+            page = translate_stage(img_arr, img_b64, dict(fresh), cfg, prev)
+        except Exception as e:
+            store.save_page(jp, dict(fresh, status=store.FAILED, error=f"{type(e).__name__}: {e}"[:500]))
+            raise
+        page = _serialize(page)
+        store.save_page(jp, page)  # 先落盘：渲染失败重跑时不用再调 Gemini
+        if page["status"] == store.NO_TEXT:
+            print("  没有要翻译的文字")
+            return store.NO_TEXT
+
+    units = store.load_units(page["units"])
+    bubbles = store.load_bubbles(page.get("bubbles") or [])
+    print(f"  [擦除+渲染] {sum(should_render(u) for u in units)} 个单元 ...")
+    n = render_stage(img_arr, units, bubbles, pp)
+    if n == 0:
+        page["status"] = store.NO_TEXT
+        print("  没有需要渲染的单元（都是音效/标签/非日文）")
     else:
-        new_texts = []
-    while len(new_texts) < len(new_missed):
-        new_texts.append("__vision__")
-
-    added_count = 0
-    for mc, mt in zip(new_missed, new_texts):
-        # 标签词在过滤阶段会被丢掉；非标签的统一给 __vision__ 占位（保证不被 SFX 过滤）
-        cleaned = mt.strip().strip("「」『』（）()[]【】").strip()
-        if cleaned in ROLE_LABEL_WORDS:
-            print(f"  ⊘ Vision 区域是标签词，跳过: {mt}")
-            continue
-        all_coords.append(mc)
-        all_polygons.append([])
-        all_directions.append("v")
-        all_texts.append("__vision__")
-        added_count += 1
-    print(f"  Vision added: {added_count} new regions (total: {len(all_coords)})")
-
-    if not all_coords:
-        print("  No text found."); return
-
-    # Step 3: 颜色采样 + 过滤
-    print("[3/6] Color & filter...")
-    coords, polygons, directions, texts, text_colors, fg_rgbs = [], [], [], [], [], []
-    for i in range(len(all_coords)):
-        t = all_texts[i] if i < len(all_texts) else ""
-        c = all_coords[i]
-        w, h = c[2]-c[0], c[3]-c[1]
-        # Vision 补检的区域绕过过滤（既然 Vision 看到了就信它）
-        if t != "__vision__" and not is_bubble_text(c, t):
-            print(f"  ✗ [{i}] \"{t}\"  ({w}x{h}, filtered)")
-            continue
-        hx, rgb = extract_text_color(img_arr, *c)
-        coords.append(c)
-        polygons.append(all_polygons[i] if i < len(all_polygons) else [])
-        directions.append(all_directions[i] if i < len(all_directions) else "v")
-        texts.append(t)
-        text_colors.append(hx)
-        fg_rgbs.append(rgb)
-        print(f"  ✓ [{i}] \"{t}\"  ({w}x{h}, color={hx})")
-
-    if not coords:
-        print("  No bubble text to translate."); return
-
-    # 渲染坐标 = 原始 coord（不扩展）
-    # 之前用 expand_narrow_coords 会挤出气泡边界挡到画面。
-    # 对横扁的标题/艺术字（宽 > 高 × 1.3），扩大高度让字号能撑起来。
-    render_coords = []
-    for i, c in enumerate(coords):
-        x1, y1, x2, y2 = c
-        bw, bh = x2 - x1, y2 - y1
-        if bw > bh * 1.3 and bh < 150:
-            # 横扁标题：高度扩展到原来的 2 倍（向两侧均匀），让 auto font size 给更大字号
-            extra = int(bh * 1.0)
-            y1 = max(0, y1 - extra // 2)
-            y2 = min(img_h, y2 + extra // 2)
-        render_coords.append([x1, y1, x2, y2])
-
-    # Step 4: Gemini Vision 翻译（直接从气泡截图翻译，绕过 MangaOCR）
-    print(f"[4/6] Vision translate via {MODEL}...")
-    translated = translate_bubbles_via_vision(img_arr, coords)
-    translated = [sanitize_translated_text(t) for t in translated]
-
-    # 角色分类标签词不翻译也不擦除（保留原图），漫画读者能直接看懂
-    SKIP_LABEL_WORDS = {
-        "长女", "次女", "三女", "四女", "五女",
-        "长姐", "次姐", "三姐", "二姐", "大姐",
-        "大女儿", "二女儿", "三女儿",
-        "長女", "長姉", "次姉",  # 日文汉字
-    }
-    for i, t in enumerate(translated):
-        cleaned = t.strip().strip("「」『』（）()[]【】")
-        if cleaned in SKIP_LABEL_WORDS:
-            print(f"  ⊘ [{i+1}] 跳过角色标签: {t}")
-            translated[i] = ""  # 清空 → 后续自动跳过擦除+渲染
-    for i, (o, t) in enumerate(zip(texts, translated)):
-        print(f"  [{i+1}] OCR={o[:40]}")
-        print(f"       Vision={t}")
-
-    # Step 5: 自适应背景色擦除（采样每个气泡的实际背景色）
-    # 注意：用原始紧凑 coord 而不是扩展 coord，避免擦除/渲染超出气泡遮挡人物
-    print("[5/6] Adaptive-bg cleaning...")
-    inpaint_coords = list(coords)  # 不做扩展
-    valid_mask = [bool(t and t.strip()) for t in translated]
-
-    # 为每个气泡采样背景色（在原图的原始 coord 范围内取样更准）
-    bg_colors = []
-    for i in range(len(coords)):
-        bg = sample_bubble_bg_color(img_arr, coords[i], polygons[i] if i < len(polygons) else None)
-        bg_colors.append(bg)
-
-    clean_pil = Image.fromarray(img_arr).copy()
-    draw = ImageDraw.Draw(clean_pil)
-    for i, c in enumerate(inpaint_coords):
-        if not valid_mask[i]:
-            continue
-        fill_color = bg_colors[i]
-        poly = polygons[i] if i < len(polygons) else None
-        if poly and len(poly) >= 3:
-            try:
-                pts = [(int(p[0]), int(p[1])) for p in poly]
-                draw.polygon(pts, fill=fill_color)
-                continue
-            except (TypeError, IndexError):
-                pass
-        # bbox 回退：圆角矩形 + 内缩 2px 避开气泡边线
-        x1, y1, x2, y2 = c
-        px1, py1 = max(0, int(x1)+2), max(0, int(y1)+2)
-        px2, py2 = min(img_w, int(x2)-2), min(img_h, int(y2)-2)
-        if px2 > px1 and py2 > py1:
-            radius = max(6, int(min(px2-px1, py2-py1) * 0.18))
-            try:
-                draw.rounded_rectangle([px1, py1, px2, py2], radius=radius, fill=fill_color)
-            except AttributeError:
-                draw.rectangle([px1, py1, px2, py2], fill=fill_color)
-
-    buf = io.BytesIO()
-    clean_pil.save(buf, format="PNG")
-    clean_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-
-    # Step 6: 渲染（先过滤空译文 —— Vision 补检可能产生空结果）
-    print("[6/6] Rendering...")
-    # 过滤掉空译文的气泡：这些可能是 Vision 误检或看不清的区域，
-    # 跳过它们能避免白底擦除原图内容
-    valid_indices = [i for i in range(len(coords))
-                     if translated[i] and translated[i].strip()]
-    skipped = len(coords) - len(valid_indices)
-    if skipped > 0:
-        print(f"  跳过 {skipped} 个空译文气泡")
-
-    bubble_states = []
-    final_coords = []
-    final_polygons = []
-    for i in valid_indices:
-        # 文字方向：短文本一律横排，长文本按气泡形状决定
-        rx1, ry1, rx2, ry2 = render_coords[i]
-        bw, bh = rx2 - rx1, ry2 - ry1
-        # 原始（未扩展）框尺寸 —— 用于判断是否是横扁标题
-        ox1, oy1, ox2, oy2 = coords[i]
-        obw, obh = ox2 - ox1, oy2 - oy1
-        is_title = obw > obh * 1.3 and obh < 150
-        tt = translated[i]
-        tlen = len(tt)
-        # 漫画中文约定：默认竖排。只有明确应该横排的情况才横排。
-        has_number = bool(re.search(r'\d', tt))
-        if has_number:
-            td = "horizontal"
-        elif tlen == 1:
-            td = "horizontal"
-        elif is_title:
-            td = "horizontal"  # 横扁标题强制横排
-        elif bw > bh * 1.5:
-            td = "horizontal"
-        else:
-            td = "vertical"
-        # 横扁标题用更大的字号
-        font_size = 48 if is_title else 28
-        final_coords.append(render_coords[i])
-        final_polygons.append(polygons[i])
-        bg_hex = "#{:02x}{:02x}{:02x}".format(*bg_colors[i])
-        bubble_states.append({
-            "originalText": texts[i],
-            "translatedText": translated[i] if i < len(translated) else "",
-            "textboxText": "",
-            "coords": render_coords[i],
-            "polygon": polygons[i],
-            "fontSize": font_size,
-            "fontFamily": FONT,
-            "textDirection": td,
-            "autoTextDirection": td,
-            "textColor": text_colors[i],
-            "fillColor": bg_hex,
-            "rotationAngle": 0,
-            "position": {"x": 0, "y": 0},
-            "strokeEnabled": False,
-            "strokeColor": "#FFFFFF",
-            "strokeWidth": 0,
-            "inpaintMethod": "solid",
-            "autoFgColor": list(fg_rgbs[i]) if fg_rgbs[i] else None,
-            "autoBgColor": None
-        })
-
-    render = requests.post(f"{API_BASE}/parallel/render",
-        json={
-            "clean_image": clean_b64,
-            "bubble_states": bubble_states,
-            "fontSize": 28,
-            "fontFamily": FONT,
-            "textDirection": "vertical",
-            "textColor": "#000000",
-            "strokeEnabled": False,
-            "strokeColor": "#FFFFFF",
-            "strokeWidth": 0,
-            "autoFontSize": True,
-            "use_individual_styles": True
-        }, timeout=120).json()
-    if not render.get("success"):
-        print(f"  FAILED: {render.get('error')}"); return
-
-    out_path = os.path.join(output_dir, os.path.splitext(name)[0] + "_translated.png")
-    b64_to_file(render["final_image"], out_path)
-    print(f"  Saved: {out_path}")
+        page["status"] = store.RENDERED
+        page["units"] = store.dump_units(units)
+        clean_stats = {}
+        for u in units:
+            if u.get("clean"):
+                clean_stats[u["clean"]] = clean_stats.get(u["clean"], 0) + 1
+        print(f"  擦除方式 {clean_stats}，已保存 {pp}")
+    store.save_page(jp, page)
+    return page["status"]
 
 
 def main():
-    parser = argparse.ArgumentParser(description="漫画翻译脚本 (日文→中文)")
+    parser = argparse.ArgumentParser(description="漫画翻译嵌字（日文 → 中文）")
     parser.add_argument("input_dir", nargs="?", default="3sisters", help="输入图片目录")
-    parser.add_argument("output_dir", nargs="?", default=None, help="输出目录 (默认: 输入目录/translated)")
+    parser.add_argument("output_dir", nargs="?", default=None, help="输出目录（默认: 输入目录/translated）")
+    parser.add_argument("--pages", default=None, help="只处理文件名匹配的页，如 '*_p1*'（通配符，逗号分隔多个）")
+    parser.add_argument("--force", action="store_true", help="忽略中间结果，重新检测和翻译")
+    parser.add_argument("--rerender", action="store_true",
+                        help="只用已有 JSON 重新擦除和渲染（不调 Gemini；手改译文后用）")
     args = parser.parse_args()
 
     input_dir = args.input_dir
     output_dir = args.output_dir or os.path.join(input_dir, "translated")
     os.makedirs(output_dir, exist_ok=True)
 
-    if not auth_configured():
-        print(
-            "ERROR: Vertex ADC is not configured. Set VERTEX_PROJECT_ID/"
-            "GOOGLE_APPLICATION_CREDENTIALS, or provide a legacy API key."
-        )
+    if not args.rerender and not auth_configured():
+        print("ERROR: Vertex ADC is not configured. Set VERTEX_PROJECT_ID/"
+              "GOOGLE_APPLICATION_CREDENTIALS, or provide a legacy API key.")
         sys.exit(1)
 
     image_exts = (".jpg", ".jpeg", ".png", ".webp")
-    images = [f for f in sorted(os.listdir(input_dir))
-              if os.path.isfile(os.path.join(input_dir, f)) and f.lower().endswith(image_exts)]
-
+    images = sorted((f for f in os.listdir(input_dir)
+                     if os.path.isfile(os.path.join(input_dir, f)) and f.lower().endswith(image_exts)),
+                    key=store.natural_key)
     if not images:
         print(f"No images found in {input_dir}")
         sys.exit(1)
+    stems = [os.path.splitext(f)[0] for f in images]
+    selected = images
+    if args.pages:
+        patterns = [p.strip() for p in args.pages.split(",") if p.strip()]
+        selected = [f for f in images if any(fnmatch.fnmatch(f, p) for p in patterns)]
 
-    print(f"Found {len(images)} image(s) in {input_dir}")
-    print(f"Output: {output_dir}")
-    print(f"Model: {MODEL}")
-    print(f"Font: {FONT}")
+    cfg = load_series_config(input_dir)
+    print(f"共 {len(images)} 张，本次处理 {len(selected)} 张；输出 {output_dir}")
+    print(f"模型 {MODEL}；字体 {FONT}；系列配置 {cfg['path'] or '无（用默认跳过词）'}")
 
-    # 断点续跑：跳过已有的输出
-    done_count = 0
-    failed = []
-    for idx, fname in enumerate(images, 1):
-        stem = os.path.splitext(fname)[0]
-        out_ok = os.path.join(output_dir, stem + "_translated.png")
-        out_review = os.path.join(output_dir, stem + "_translated_REVIEW.png")
-        if os.path.exists(out_ok) or os.path.exists(out_review):
-            print(f"\n[{idx}/{len(images)}] SKIP {fname} (已存在)")
-            done_count += 1
-            continue
-
-        print(f"\n[{idx}/{len(images)}] {fname}")
+    results, failed = {}, []
+    t_all = time.time()
+    for idx, fname in enumerate(selected, 1):
+        print(f"\n[{idx}/{len(selected)}] {fname}")
+        t0, calls0 = time.time(), STATS["gemini_calls"]
         try:
-            translate_image(os.path.join(input_dir, fname), output_dir)
-            done_count += 1
+            status = process_page(os.path.join(input_dir, fname), output_dir, stems, cfg,
+                                  force=args.force, rerender=args.rerender)
+            results[status] = results.get(status, 0) + 1
         except Exception as e:
-            print(f"  ✗ EXCEPTION: {type(e).__name__}: {e}")
+            print(f"  ✗ 失败: {type(e).__name__}: {e}")
             failed.append(fname)
-            continue
+        print(f"  用时 {time.time() - t0:.1f}s，Gemini 调用 {STATS['gemini_calls'] - calls0} 次")
 
-    print(f"\n{'='*60}")
-    print(f"All done! {done_count}/{len(images)} processed")
+    print(f"\n{'=' * 60}")
+    print(f"完成：{results}；失败 {len(failed)} 张；总用时 {time.time() - t_all:.0f}s，"
+          f"Gemini 调用共 {STATS['gemini_calls']} 次")
+    for f in failed:
+        print(f"  - {f}")
     if failed:
-        print(f"Failed ({len(failed)}):")
-        for f in failed:
-            print(f"  - {f}")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ def main():
             "failed_count": len(failed),
             "failed": [{"stem": s, "issues": i} for s, i in failed]
         }, f, ensure_ascii=False, indent=2)
-    print(f"\n详细结果保存到 audit_result.json")
+    print("\n详细结果保存到 audit_result.json")
 
 
 if __name__ == "__main__":
