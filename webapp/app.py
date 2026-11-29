@@ -13,6 +13,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -206,9 +207,13 @@ def main():
     parser.add_argument("--data", default=str(DATA_ROOT))
     parser.add_argument("--no-private", action="store_true", help="不开私有网关和 SSH 隧道（只本机用）")
     parser.add_argument("--no-backend", action="store_true", help="不托管 Saber 后端（自己另开）")
+    parser.add_argument("--parent-pid", type=int, help="这个进程退出时本服务也退出（计划任务的启动脚本传自己的 PID）")
+    parser.add_argument("--log-file", help="自己写日志（含 print 输出）；不经父进程管道，父进程没了也写得进去")
     args = parser.parse_args()
 
     os.chdir(REPO_ROOT)  # translate_manga 的 .env、字体路径都相对仓库根目录
+    if args.log_file:
+        open_log_file(Path(args.log_file))
     # process_page 会打印原文 / 译文；控制台是 GBK 时遇到 ♪♥ 会抛 UnicodeEncodeError，整页白翻
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -237,7 +242,38 @@ def main():
 
     import uvicorn
     # 页面每 5 秒轮询一次，访问日志会把 service.log 撑大，关掉
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info", access_log=False)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="info",
+                                           access_log=False))
+    if args.parent_pid:
+        watch_parent(args.parent_pid, server)
+    server.run()
+
+
+def open_log_file(path: Path, max_bytes=20 << 20):
+    """stdout / stderr 都改写到日志文件（行缓冲）；超过 max_bytes 先把旧的挪成 .1。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > max_bytes:
+        os.replace(path, path.with_name(path.name + ".1"))
+    stream = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+    sys.stdout = sys.stderr = stream
+    return stream
+
+
+def watch_parent(pid, server, interval=2.0):
+    """父进程（计划任务里的 pwsh）没了就正常关闭：停止计划任务时只会结束 pwsh，不管它启动的 Python。"""
+    import psutil
+    try:
+        parent = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        parent = None
+
+    def run():
+        while parent is not None and parent.is_running():
+            time.sleep(interval)
+        log.info("父进程 %s 已退出，服务随之关闭", pid)
+        server.should_exit = True
+
+    threading.Thread(target=run, daemon=True, name="parent-watch").start()
 
 
 if __name__ == "__main__":

@@ -671,6 +671,45 @@ class PrivateAccessTests(Base):
             out.write.assert_called_once_with(f"proxy_set_header X-Manga-Gateway {TOKEN};\n")
 
 
+class ParentWatchTests(unittest.TestCase):
+    def test_server_told_to_exit_when_parent_dies(self):
+        import subprocess
+        import sys
+        from types import SimpleNamespace
+        from webapp.app import watch_parent
+        parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+        server = SimpleNamespace(should_exit=False)
+        watch_parent(parent.pid, server, interval=0.05)
+        time.sleep(0.2)
+        self.assertFalse(server.should_exit)
+        parent.wait(10)
+        wait_until(lambda: server.should_exit)
+
+    def test_log_file_rotates_and_takes_over_stdio(self):
+        import sys
+        from webapp.app import open_log_file
+        tmp = Path(tempfile.mkdtemp())
+        log = tmp / "service.log"
+        log.write_bytes(b"x" * 100)
+        old = (sys.stdout, sys.stderr)
+        try:
+            stream = open_log_file(log, max_bytes=50)
+            print("译文 ♪")
+            stream.close()
+        finally:
+            sys.stdout, sys.stderr = old
+        self.assertEqual((tmp / "service.log.1").read_bytes(), b"x" * 100)
+        self.assertEqual(log.read_text(encoding="utf-8"), "译文 ♪\n")
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_missing_parent_exits_immediately(self):
+        from types import SimpleNamespace
+        from webapp.app import watch_parent
+        server = SimpleNamespace(should_exit=False)
+        watch_parent(4_000_000, server, interval=0.05)
+        wait_until(lambda: server.should_exit)
+
+
 class BackendTests(Base):
     def test_kill_only_own_process_tree(self):
         import subprocess

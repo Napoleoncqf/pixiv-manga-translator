@@ -261,7 +261,8 @@ Start-ScheduledTask -TaskName 'Isotope Manga Translator'
 - 结果：`result.zip` 放原尺寸 PNG（没有字或失败的页放原图）；`result.pdf` 用于阅读（JPEG，长边封顶 3000）。
 - 取消：当前页翻完就停；"继续翻译 / 重试失败页"只跑没完成的页，已翻译的页靠 `<页>.json` 续跑，不再调 Gemini。服务重启后没跑完的任务自动接着跑。
 - 显存：队列空 5 分钟后释放 Koharu / LaMa；每页开始前查本机照片小屋（`127.0.0.1:8292`），它在生图就先等。反过来照片小屋并不知道这边在跑，两边同时跑可能显存不够。
-- 数据和日志都在 `webapp-data/`（不进 Git）：`jobs/<任务>/`、`service.log`、`saber-backend.log`、`private-bridge.log`。任务不会自动清理，在页面上删除。
+- 数据和日志都在 `webapp-data/`（不进 Git）：`jobs/<任务>/`、`service.log`（超过 20 MB 轮换成 `.1`）、`service-console.log`（Python 起来之前的报错）、`saber-backend.log`、`private-bridge.log`。任务不会自动清理，在页面上删除。
+- 停止计划任务时服务会跟着退出（`--parent-pid`），SSH 隧道和 Saber 后端随服务一起结束（Job Object），不留孤儿进程；正在翻的那页下次启动接着跑。
 
 ## 配置项 (.env)
 
