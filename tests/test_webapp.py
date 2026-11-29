@@ -440,5 +440,83 @@ class AppTests(Base):
             self.assertEqual(r.status_code, 413)
 
 
+class PrivateAccessTests(Base):
+    def test_gateway_listener_requires_token_and_host(self):
+        from webapp.private_access import GatewayOnly
+        m = self.manager(start=False)
+        app = create_app(m, private_access={"token": TOKEN}, auth_ready=lambda: True)
+        with TestClient(GatewayOnly(app, TOKEN), base_url="https://isotopebase.com") as c:
+            self.assertEqual(c.get("/api/state").status_code, 403)
+            self.assertEqual(c.get("/api/state", headers={"X-Manga-Gateway": TOKEN}).status_code, 200)
+        self.mgr.stop()
+        with TestClient(GatewayOnly(app, TOKEN), base_url="http://127.0.0.1") as c:
+            # 隧道入口上伪造本机 Host 也不行
+            self.assertEqual(c.get("/api/state", headers={"X-Manga-Gateway": TOKEN}).status_code, 403)
+
+    def test_dpapi_roundtrip_and_validation(self):
+        from webapp import private_access as P
+        path = self.tmp / "cfg.json"
+        self.assertIsNone(P.load_private_access(path))
+        P.save_private_access(TOKEN, path)
+        self.assertNotIn(TOKEN, path.read_text(encoding="utf-8"))
+        self.assertEqual(P.load_private_access(path)["token"], TOKEN)
+        with self.assertRaises(ValueError):
+            P.save_private_access("short", path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["ssh_host"] = "elsewhere"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            P.load_private_access(path)
+
+    def test_bridge_command_binds_server_loopback_only(self):
+        from webapp.private_access import PrivateBridge
+        b = PrivateBridge({"remote_port": 18893, "ssh_host": "jd"}, 8297, self.tmp)
+        cmd = b.command("ssh.exe")
+        self.assertIn("127.0.0.1:18893:127.0.0.1:8297", cmd)
+        self.assertIn("ExitOnForwardFailure=yes", cmd)
+        self.assertEqual(cmd[-1], "jd")
+
+    def test_setup_refuses_to_print_token_to_terminal(self):
+        from webapp import private_access as P
+        from webapp import setup_private as S
+        path = self.tmp / "cfg.json"
+        P.save_private_access(TOKEN, path)
+        with patch.object(S, "load_private_access", lambda: P.load_private_access(path)), \
+                patch("sys.stdout") as out:
+            out.isatty.return_value = True
+            self.assertEqual(S.main(["--print-nginx-include"]), 1)
+            out.write.assert_not_called()
+            out.isatty.return_value = False
+            self.assertEqual(S.main(["--print-nginx-include"]), 0)
+            out.write.assert_called_once_with(f"proxy_set_header X-Manga-Gateway {TOKEN};\n")
+
+
+class BackendTests(Base):
+    def test_kill_only_own_process_tree(self):
+        import subprocess
+        import sys
+        from webapp.backend import SaberBackend
+        b = SaberBackend(self.tmp, self.tmp, port=1)
+        child = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); time.sleep(60)"
+        b.proc = subprocess.Popen([sys.executable, "-c", child])
+        import psutil
+        wait_until(lambda: psutil.Process(b.proc.pid).children())
+        grandchild = psutil.Process(b.proc.pid).children()[0]
+        b._kill_ours()
+        self.assertIsNotNone(b.proc.poll())
+        self.assertFalse(grandchild.is_running() and grandchild.status() != psutil.STATUS_ZOMBIE)
+
+    def test_does_not_spawn_when_port_in_use(self):
+        from webapp.backend import SaberBackend
+        b = SaberBackend(self.tmp, self.tmp, check_every=0.05)
+        spawned = []
+        with patch.object(SaberBackend, "alive", lambda self: True), \
+                patch.object(SaberBackend, "_spawn", lambda self: spawned.append(1)):
+            b.start()
+            time.sleep(0.3)
+            b.stop()
+        self.assertEqual(spawned, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -208,6 +208,8 @@ def main():
 
     os.chdir(REPO_ROOT)  # translate_manga 的 .env、字体路径都相对仓库根目录
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    from webapp.winjob import bind_children_to_this_process
+    bind_children_to_this_process()  # SSH 隧道、Saber 后端随本服务一起结束
     manager = JobManager(args.data)
     private_access = bridge = backend = None
     if not args.no_private:
@@ -224,7 +226,8 @@ def main():
                      gateway_port=args.port + 1 if private_access else None, bridge=bridge, backend=backend)
 
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+    # 页面每 5 秒轮询一次，访问日志会把 service.log 撑大，关掉
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info", access_log=False)
 
 
 if __name__ == "__main__":

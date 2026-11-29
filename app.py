@@ -365,8 +365,9 @@ if __name__ == '__main__':
     cli = sys.modules['flask.cli']
     cli.show_server_banner = lambda *x: None
     
-    # host='0.0.0.0' 监听所有网络接口，允许局域网访问
+    # 平时 host='0.0.0.0' 允许局域网访问；headless（给翻译脚本 / 网页服务当后端，常驻）只听本机
     # threaded=True 启用多线程模式，支持长时间运行的请求
-    app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False, threaded=True)
+    host = '127.0.0.1' if headless else '0.0.0.0'
+    app.run(host=host, port=5000, debug=False, use_reloader=False, threaded=True)
 
     
