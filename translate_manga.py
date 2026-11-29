@@ -40,6 +40,7 @@ load_dotenv()
 API_BASE = os.getenv("TRANSLATE_API_BASE", "http://127.0.0.1:5000/api")
 MODEL = os.getenv("TRANSLATE_MODEL", "gemini-3.1-pro-preview")
 FONT = os.getenv("TRANSLATE_FONT", "src/app/static/fonts/ZhanKuKuaiLeTi.ttf")
+FONT_CAP_RATIO = 0.06  # 自动字号上限 = 图片短边 × 此值（2315px 宽约 138px，和原作强调字差不多）
 
 STATS = {"gemini_calls": 0}
 
@@ -648,6 +649,8 @@ def render_stage(img_arr, units, bubbles, out_path):
         "strokeColor": "#FFFFFF",
         "strokeWidth": 0,
         "autoFontSize": True,
+        # 渲染器默认上限 80px，3000px 级的整页上大气泡里的字会被压小
+        "maxFontSize": max(80, int(min(h, w) * FONT_CAP_RATIO)),
         "use_individual_styles": True,
     }, timeout=180).json()
     if not render.get("success"):

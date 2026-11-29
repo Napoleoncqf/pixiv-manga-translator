@@ -277,6 +277,7 @@ Gemini Vision 对普通字体的日文读取非常准确。但：
 # translate_manga.py
 TRANSLATE_MODEL = "gemini-3.1-pro-preview"   # thinkingLevel=HIGH，maxOutputTokens=32000
 ANNOTATED_PAGE_MAX_DIM = 2400                # 编号整页图长边（同时用来查漏）
+FONT_CAP_RATIO = 0.06                        # 自动字号上限 = 图片短边 × 0.06（渲染器默认写死 80px，3000px 级整页上大气泡的字会被压小）
 
 # pipeline/layout.py —— Koharu Layout HighRes 的 config.json
 RESOLUTION = 1920                            # 推理前先把页面缩到这个长边

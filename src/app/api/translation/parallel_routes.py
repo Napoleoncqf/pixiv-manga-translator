@@ -423,6 +423,8 @@ def parallel_render():
         stroke_color = data.get('strokeColor', '#FFFFFF')
         stroke_width = data.get('strokeWidth', 2)
         auto_font_size = data.get('autoFontSize', False)
+        # 自动字号上限；默认 80 沿用网页端，高分辨率整页由调用方按图片尺寸放大
+        max_font_size = max(12, int(data.get('maxFontSize') or 80))
         use_individual_styles = data.get('use_individual_styles', True)
         
         # 转换为BubbleState对象
@@ -471,7 +473,8 @@ def parallel_render():
                     bubble_height = y2 - y1
                     calculated_size = calculate_auto_font_size(
                         state.translated_text, bubble_width, bubble_height,
-                        state.text_direction, state.font_family
+                        state.text_direction, state.font_family,
+                        max_size=max_font_size
                     )
                     state.font_size = calculated_size
         
