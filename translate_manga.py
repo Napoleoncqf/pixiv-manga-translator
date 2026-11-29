@@ -51,6 +51,10 @@ class GeminiError(RuntimeError):
     """Gemini 调用没有拿到完整的正常结果（被拦截、截断、HTTP 错误、JSON 不合法）。"""
 
 
+# 连不上或连接被中途断开（代理节点抖动时常见 SSLEOFError）就等一会儿重连；读超时不在此列，
+# 那是已经等满了 timeout 秒，交给调用方自己的重试
+NETWORK_RETRY_DELAYS = (5, 15)
+
 # 思考档位：Gemini 3 系列用 thinkingLevel，2.5 系列用 thinkingBudget（token 数）
 _THINKING_BUDGETS = {"low": 1536, "high": 8192}
 
@@ -96,7 +100,17 @@ def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
     payload = {"contents": contents, "generationConfig": gen_config}
     client = build_vertex_client()
     STATS["gemini_calls"] += 1
-    r = client.post(model, payload, timeout=timeout or 300)
+    for delay in (*NETWORK_RETRY_DELAYS, None):
+        try:
+            r = client.post(model, payload, timeout=timeout or 300)
+            break
+        except requests.ConnectionError as e:
+            # 只报异常类型：异常文本带请求 URL，旧 key 方式时 URL 里有凭据
+            if delay is None:
+                raise GeminiError(f"Vertex {model} 网络错误，重试 {len(NETWORK_RETRY_DELAYS)} 次仍失败: "
+                                  f"{type(e).__name__}") from None
+            print(f"     ⚠ Vertex 网络错误（{type(e).__name__}），{delay} 秒后重试")
+            time.sleep(delay)
     try:
         data = r.json()
     except ValueError:

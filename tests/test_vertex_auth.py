@@ -143,6 +143,47 @@ def _call(response, **kwargs):
     return result, fake_client.calls[0][1]
 
 
+class _FlakyClient:
+    """前 fail 次抛连接断开（异常文本里带 key，模拟旧 key 方式的 URL），之后正常返回。"""
+
+    def __init__(self, fail):
+        self.fail = fail
+        self.calls = 0
+
+    def post(self, model, payload, timeout):
+        import requests
+        self.calls += 1
+        if self.calls <= self.fail:
+            raise requests.exceptions.SSLError("EOF for url https://x/?key=SECRET")
+        return FakeResponse({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]})
+
+
+class NetworkRetryTests(unittest.TestCase):
+    def _chat(self, client):
+        with patch.object(translate_manga, "build_vertex_client", return_value=client), \
+                patch.object(translate_manga.time, "sleep") as sleep, patch("builtins.print"):
+            try:
+                return translate_manga.chat_create(model="gemini-2.5-flash",
+                                                   messages=[{"role": "user", "content": "hi"}])
+            finally:
+                self.sleeps = [c.args[0] for c in sleep.call_args_list]
+
+    def test_connection_drop_is_retried(self):
+        client = _FlakyClient(fail=1)
+        self.assertEqual(self._chat(client), "ok")
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(self.sleeps, [translate_manga.NETWORK_RETRY_DELAYS[0]])
+
+    def test_gives_up_with_gemini_error_without_url(self):
+        client = _FlakyClient(fail=99)
+        with self.assertRaises(translate_manga.GeminiError) as cm:
+            self._chat(client)
+        self.assertEqual(client.calls, len(translate_manga.NETWORK_RETRY_DELAYS) + 1)
+        self.assertIn("SSLError", str(cm.exception))
+        self.assertNotIn("SECRET", str(cm.exception))
+        self.assertIsNone(cm.exception.__cause__)
+
+
 class GeminiResponseTests(unittest.TestCase):
     def test_gemini3_uses_thinking_level_and_schema(self):
         schema = {"type": "OBJECT", "properties": {"1": {"type": "STRING"}}}
