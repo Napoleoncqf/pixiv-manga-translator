@@ -259,6 +259,7 @@ Start-ScheduledTask -TaskName 'Isotope Manga Translator'
 - 限制：单次 100 MB、200 页，每张图不超过 6000 万像素；PDF 不能带密码。
 - PDF 拆页时，整页只有一张正向 JPEG/PNG 的直接取原图，其余按 300dpi 渲染（长边封顶 4000）。
 - 结果：`result.zip` 放原尺寸 PNG（没有字或失败的页放原图）；`result.pdf` 用于阅读（JPEG，长边封顶 3000）。
+- 备用模型：Gemini 重试用完（断线重连 2 次、整页再试 1 次都不行）时，按 `TRANSLATE_FALLBACK_MODEL` 的顺序改用备用模型翻这一页。备用模型不查漏（框坐标习惯和 Gemini 不同），用了备用的页在缩略图上标"备用"，页 JSON 记 `fallback_model`，想换回 Gemini 就用 CLI `--pages <那几页> --force` 重翻。2026-11-29 用 4 页实测：Kimi-K2.6 译文最接近 Gemini，但一页 2–5 分钟；Qwen3-VL-32B 每页 20–40 秒、最稳，但会认错字；所以 Kimi 在前、Qwen 兜底。
 - 取消：当前页翻完就停；"继续翻译 / 重试失败页"只跑没完成的页，已翻译的页靠 `<页>.json` 续跑，不再调 Gemini。服务重启后没跑完的任务自动接着跑。
 - 显存：队列空 5 分钟后释放 Koharu / LaMa；每页开始前查本机照片小屋（`127.0.0.1:8292`），它在生图就先等。反过来照片小屋并不知道这边在跑，两边同时跑可能显存不够。
 - 数据和日志都在 `webapp-data/`（不进 Git）：`jobs/<任务>/`、`service.log`（超过 20 MB 轮换成 `.1`）、`service-console.log`（Python 起来之前的报错）、`saber-backend.log`、`private-bridge.log`。任务不会自动清理，在页面上删除。
@@ -275,6 +276,9 @@ Start-ScheduledTask -TaskName 'Isotope Manga Translator'
 | `GOOGLE_APPLICATION_CREDENTIALS` | — | 服务账号 JSON 路径 |
 | `VERTEX_API_KEY` / `GEMINI_API_KEY` | — | 没有项目配置时的旧 key 回退 |
 | `TRANSLATE_MODEL` | `gemini-3.1-pro-preview` | 翻译模型 |
+| `TRANSLATE_FALLBACK_MODEL` | 空（不启用） | 备用翻译模型，逗号分隔、按顺序尝试，如 `Pro/moonshotai/Kimi-K2.6,Qwen/Qwen3-VL-32B-Instruct` |
+| `TRANSLATE_FALLBACK_TIMEOUT` | `420` | 每个备用模型等多少秒 |
+| `LLM_BASE_URL` / `LLM_API_KEY` | — | 备用模型的 OpenAI 兼容接口（硅基流动 `https://api.siliconflow.cn/v1`），直连不走代理 |
 | `AUDIT_MODEL` | `gemini-2.5-flash` | 审查模型 |
 | `TRANSLATE_FONT` | `src/app/static/fonts/ZhanKuKuaiLeTi.ttf` | 渲染字体 |
 | `TRANSLATE_API_BASE` | `http://127.0.0.1:5000/api` | 后端地址 |

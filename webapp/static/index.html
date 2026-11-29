@@ -372,7 +372,8 @@ function renderDetail() {
   const st = jobStatus({ ...sum, ...j, done, failed, total: j.total });
   $("dname").textContent = j.name;
   $("dmeta").replaceChildren(h("span", { class: "badge " + st.cls }, st.text), " ",
-    jobMeta({ ...sum, ...j, done, total: j.total }) + (j.gemini_calls ? ` · Gemini ${j.gemini_calls} 次` : ""));
+    jobMeta({ ...sum, ...j, done, total: j.total }) + (j.gemini_calls ? ` · Gemini ${j.gemini_calls} 次` : "")
+      + (j.fallback_calls ? ` · 备用 ${j.fallback_calls} 次` : ""));
   const pct = j.total ? Math.round(100 * done / j.total) : 0;
   $("dbar").firstChild.style.width = pct + "%";
   $("dbar").classList.toggle("hidden", !ACTIVE.includes(j.status));
@@ -380,8 +381,10 @@ function renderDetail() {
   if (j.waiting) notes.push(j.waiting);
   if (j.error) notes.push(j.error);
   if (sum.cancelling) notes.push("正在取消：当前这一页翻完就停。");
-  const review = j.pages.filter((p) => p.review && p.review.length).length;
-  if (review) notes.push(`${review} 页有待复核的字（Gemini 说有字，但没找到可靠位置，保留了原图）。`);
+  const fallback = j.pages.filter((p) => p.fallback).length;
+  if (fallback) notes.push(`${fallback} 页由备用模型翻译（Gemini 不可用时自动换的，缩略图标“备用”），质量可能差一些，也没有查漏。`);
+  const review = j.pages.filter((p) => !p.fallback && p.review && p.review.length).length;
+  if (review) notes.push(`${review} 页有待复核的地方，点开那一页看具体原因。`);
   $("dnote").textContent = notes.join(" ");
 
   // 按钮组合变了才重建，免得轮询刷新时正好点在被替换掉的按钮上
@@ -419,7 +422,7 @@ function renderGrid(j) {
   }
   if (grid.firstChild && grid.firstChild.classList.contains("empty")) grid.replaceChildren();
   j.pages.forEach((p, i) => {
-    const key = p.status + "|" + (p.seconds || "");
+    const key = p.status + "|" + (p.seconds || "") + "|" + (p.fallback || "");
     const old = S.thumbs.get(p.stem);
     if (old && old.key === key) return;
     const ready = p.status !== "pending" && p.status !== "running";
@@ -428,7 +431,10 @@ function renderGrid(j) {
       ready ? h("img", { src: previewUrl(j, p, "s"), alt: p.name, loading: "lazy" })
             : h("span", { class: "ph" }, PAGE_TAG[p.status]),
       h("span", { class: "num" }, String(i + 1)),
-      ready && PAGE_TAG[p.status] ? h("span", { class: "tag" + (p.status === "failed" ? " bad" : "") }, PAGE_TAG[p.status]) : null);
+      ready && (PAGE_TAG[p.status] || p.fallback)
+        ? h("span", { class: "tag" + (p.status === "failed" ? " bad" : ""), title: p.fallback ? "备用模型：" + p.fallback : "" },
+            [PAGE_TAG[p.status], p.fallback && "备用"].filter(Boolean).join(" · "))
+        : null);
     if (old) old.el.replaceWith(btn); else grid.append(btn);
     S.thumbs.set(p.stem, { key, el: btn });
   });

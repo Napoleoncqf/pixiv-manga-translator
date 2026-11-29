@@ -11,7 +11,10 @@ Set-Location -LiteralPath $repo
 $watch = @('--parent-pid', $PID)
 $launcher = (Get-Process -Id $PID).Parent
 # 外层进程已经没了（比如任务刚启动就被停止）就不启动，免得服务只盯着本 pwsh、成了没人管的孤儿
-if (-not $launcher) { Write-Output "外层进程已退出，不启动服务"; exit 1 }
+if (-not $launcher) {
+    Add-Content -LiteralPath "$data/service-console.log" -Value "$(Get-Date -Format s) 外层进程已退出，不启动服务" -Encoding utf8
+    exit 1
+}
 if ($launcher.ProcessName -eq 'conhost') { $watch += @('--parent-pid', $launcher.Id) }
 # --log-file：服务自己写日志；这里的重定向只接 Python 起来之前的报错（比如 venv 坏了）
 & "$repo/venv-pipeline/Scripts/python.exe" -u -m webapp.app @watch --log-file "$data/service.log" *>> "$data/service-console.log"

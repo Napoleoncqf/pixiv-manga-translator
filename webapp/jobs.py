@@ -107,6 +107,9 @@ class PipelineTranslator:
     def gemini_calls(self):
         return self._tm.STATS["gemini_calls"] if self._tm else 0
 
+    def fallback_calls(self):
+        return self._tm.STATS.get("fallback_calls", 0) if self._tm else 0
+
     def loaded(self):
         return bool(self._tm and self._tm._MODELS)
 
@@ -253,6 +256,7 @@ class JobManager:
             "current": job.get("current"), "waiting": job.get("waiting"), "error": job.get("error"),
             "cancelling": job["id"] in self._cancel,
             "outputs": job.get("outputs", []), "gemini_calls": job.get("gemini_calls", 0),
+            "fallback_calls": job.get("fallback_calls", 0),
             "seconds_per_page": round(sum(timed) / len(timed), 1) if timed else None,
             "queue_position": (list(self._queue).index(job["id"]) + 1) if job["id"] in self._queue else None,
         }
@@ -352,7 +356,7 @@ class JobManager:
     @staticmethod
     def _new_page(stem, name, file, size=None):
         return {"stem": stem, "name": name, "file": file, "size": size, "status": PENDING,
-                "error": None, "seconds": None, "review": []}
+                "error": None, "seconds": None, "review": [], "fallback": None}
 
     # ── 操作 ──
 
@@ -576,7 +580,7 @@ class JobManager:
 
     def _run_page(self, job, jdir, page, stems, cfg):
         stem = page["stem"]
-        t0, calls0 = time.monotonic(), self.translator.gemini_calls()
+        t0, calls0, fb0 = time.monotonic(), self.translator.gemini_calls(), self.translator.fallback_calls()
         error = None
         try:
             status = self.translator.translate_page(jdir / "input" / page["file"], jdir / "output", stems, cfg)
@@ -586,7 +590,7 @@ class JobManager:
             log.error("任务 %s 第 %s 页失败\n%s", job["id"], stem, redact(traceback.format_exc()))
             status, error = PAGE_FAILED, _err(e)
         seconds = round(time.monotonic() - t0, 1)
-        review = self._review(jdir, stem)
+        review, fallback = self._page_notes(jdir, stem)
         try:
             self._make_previews(jdir, page, status)
         except Exception as e:
@@ -594,18 +598,21 @@ class JobManager:
             if status != PAGE_FAILED:
                 status, error = PAGE_FAILED, f"预览图生成失败：{type(e).__name__}"
         with self._cond:
-            page.update(status=status, error=error, seconds=seconds, review=review)
+            page.update(status=status, error=error, seconds=seconds, review=review, fallback=fallback)
             job["current"] = None
             job["gemini_calls"] = job.get("gemini_calls", 0) + self.translator.gemini_calls() - calls0
+            job["fallback_calls"] = job.get("fallback_calls", 0) + self.translator.fallback_calls() - fb0
             self._save(job)
 
     @staticmethod
-    def _review(jdir, stem):
+    def _page_notes(jdir, stem):
+        """页 JSON 里的待复核项，以及翻这页用的备用模型（没用就是 None）。"""
         try:
             data = json.loads((jdir / "output" / f"{stem}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return []
-        return [str(r.get("text") or "?") for r in (data.get("needs_review") or [])]
+            return [], None
+        review = [str(r.get("text") or "?") for r in (data.get("needs_review") or []) if isinstance(r, dict)]
+        return review, data.get("fallback_model") or None
 
     @staticmethod
     def _final_image(jdir, page):

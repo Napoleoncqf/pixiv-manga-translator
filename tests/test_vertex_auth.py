@@ -174,6 +174,23 @@ class NetworkRetryTests(unittest.TestCase):
         self.assertEqual(client.calls, 2)
         self.assertEqual(self.sleeps, [translate_manga.NETWORK_RETRY_DELAYS[0]])
 
+    def test_read_timeout_and_auth_failure_become_gemini_error(self):
+        import requests
+
+        class Slow:
+            def post(self, *a, **k):
+                raise requests.exceptions.ReadTimeout("read timed out https://x/?key=SECRET")
+
+        with self.assertRaises(translate_manga.GeminiError) as cm:
+            self._chat(Slow())
+        self.assertIn("ReadTimeout", str(cm.exception))
+        self.assertNotIn("SECRET", str(cm.exception))
+        self.assertEqual(self.sleeps, [])  # 读超时不在这里重连
+        with patch.object(translate_manga, "build_vertex_client", side_effect=RuntimeError("token SECRET")), \
+                self.assertRaises(translate_manga.GeminiError) as cm:
+            translate_manga.chat_create(model="m", messages=[{"role": "user", "content": "hi"}])
+        self.assertNotIn("SECRET", str(cm.exception))
+
     def test_gives_up_with_gemini_error_without_url(self):
         client = _FlakyClient(fail=99)
         with self.assertRaises(translate_manga.GeminiError) as cm:
@@ -182,6 +199,16 @@ class NetworkRetryTests(unittest.TestCase):
         self.assertIn("SSLError", str(cm.exception))
         self.assertNotIn("SECRET", str(cm.exception))
         self.assertIsNone(cm.exception.__cause__)
+
+
+class GeminiMalformedResponseTests(unittest.TestCase):
+    def test_odd_shapes_become_gemini_error(self):
+        for data, status in (({"candidates": [None]}, 200), (["x"], 200), ({"error": ["x"]}, 500),
+                             ({"candidates": [{"finishReason": "STOP", "content": {"parts": "x"}}]}, 200),
+                             ({"promptFeedback": {"blockReason": "secret text"}}, 200)):
+            with self.subTest(data=data), self.assertRaises(translate_manga.GeminiError) as cm:
+                _call(FakeResponse(data, status_code=status))
+            self.assertNotIn("secret", str(cm.exception))
 
 
 class GeminiResponseTests(unittest.TestCase):

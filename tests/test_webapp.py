@@ -63,6 +63,8 @@ class FakeTranslator:
         self._loaded = False
         self.released = 0
         self._gemini = 0
+        self._fallback = 0
+        self.fallback = set()     # 这些页模拟"Gemini 失败、备用模型翻成"
 
     def series_config(self, input_dir):
         return {"skip_words": set()}
@@ -78,6 +80,9 @@ class FakeTranslator:
         if stem in self.fail:
             raise RuntimeError("模拟失败")
         page = {"status": store.RENDERED, "needs_review": [{"text": "漏字"}] if stem.endswith("1") else []}
+        if stem in self.fallback:
+            self._fallback += 1
+            page.update(fallback_model="Kimi/Test", needs_review=[{"text": "本页由备用模型 Kimi/Test 翻译，没有查漏"}])
         if stem in self.no_text:
             page["status"] = store.NO_TEXT
         Path(output_dir, f"{stem}.json").write_text(json.dumps(page), encoding="utf-8")
@@ -88,6 +93,9 @@ class FakeTranslator:
 
     def gemini_calls(self):
         return self._gemini
+
+    def fallback_calls(self):
+        return self._fallback
 
     def loaded(self):
         return self._loaded
@@ -203,6 +211,16 @@ class PdfIoTests(Base):
 
 
 class JobFlowTests(Base):
+    def test_fallback_pages_counted_and_marked(self):
+        self.tr.fallback = {"p002"}
+        m = self.manager()
+        job = m.create(self.images("a.png", "b.png"))
+        done = self.wait_status(job["id"], J.DONE)
+        self.assertEqual(done["fallback_calls"], 1)
+        self.assertEqual([p["fallback"] for p in done["pages"]], [None, "Kimi/Test"])
+        self.assertIn("备用模型", done["pages"][1]["review"][0])
+        self.assertEqual(m.summaries()[0]["fallback_calls"], 1)
+
     def test_page_constants_match_store(self):
         self.assertEqual((J.RENDERED, J.NO_TEXT), (store.RENDERED, store.NO_TEXT))
 
@@ -213,7 +231,9 @@ class JobFlowTests(Base):
         self.assertEqual([p["name"] for p in done["pages"]], ["b1.png", "b2.png", "b10.png"])
         self.assertEqual(self.tr.calls, ["p001", "p002", "p003"])
         self.assertEqual(done["gemini_calls"], 3)
+        self.assertEqual(done["fallback_calls"], 0)
         self.assertEqual(done["pages"][0]["review"], ["漏字"])
+        self.assertEqual([p["fallback"] for p in done["pages"]], [None, None, None])
         jdir = m.job_dir(job["id"])
         for p in done["pages"]:
             for suffix in "tos":

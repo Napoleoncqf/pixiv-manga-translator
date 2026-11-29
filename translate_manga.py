@@ -33,6 +33,7 @@ from pipeline.inpaint import analyze_units, erase_units
 from pipeline.masks import (box_area, box_intersection, box_union, clip_box, containment, crop,
                             decode_png_mask_b64, erode, expand_box, inter_area, iou, mask_bbox)
 from pipeline.regions import bubble_of, build_units
+from fallback_llm import FallbackError, fallback_configured, fallback_json, fallback_models
 from vertex_auth import auth_configured, build_vertex_client
 
 # 加载 .env 配置
@@ -43,7 +44,7 @@ MODEL = os.getenv("TRANSLATE_MODEL", "gemini-3.1-pro-preview")
 FONT = os.getenv("TRANSLATE_FONT", "src/app/static/fonts/ZhanKuKuaiLeTi.ttf")
 FONT_CAP_RATIO = 0.06  # 自动字号上限 = 图片短边 × 此值（2315px 宽约 138px，和原作强调字差不多）
 
-STATS = {"gemini_calls": 0}
+STATS = {"gemini_calls": 0, "fallback_calls": 0}
 
 # ── Vertex 调用（鉴权在 vertex_auth.py：有项目配置走 ADC，否则回退旧 key）──
 
@@ -98,40 +99,57 @@ def chat_create(model=None, messages=None, temperature=0.1, max_tokens=4000,
         gen_config["responseMimeType"] = "application/json"
         gen_config["responseSchema"] = response_schema
     payload = {"contents": contents, "generationConfig": gen_config}
-    client = build_vertex_client()
     STATS["gemini_calls"] += 1
+    # 这里抛出的异常一律只报类型：异常文本可能带请求 URL（旧 key 方式时 URL 里有凭据）或请求头
+    try:
+        client = build_vertex_client()
+    except Exception as e:
+        raise GeminiError(f"Vertex 鉴权准备失败: {type(e).__name__}") from None
     for delay in (*NETWORK_RETRY_DELAYS, None):
         try:
             r = client.post(model, payload, timeout=timeout or 300)
             break
-        except requests.ConnectionError as e:
-            # 只报异常类型：异常文本带请求 URL，旧 key 方式时 URL 里有凭据
+        except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
             if delay is None:
                 raise GeminiError(f"Vertex {model} 网络错误，重试 {len(NETWORK_RETRY_DELAYS)} 次仍失败: "
                                   f"{type(e).__name__}") from None
             print(f"     ⚠ Vertex 网络错误（{type(e).__name__}），{delay} 秒后重试")
             time.sleep(delay)
+        except Exception as e:  # 读超时、鉴权刷新失败等：交给调用方的整页重试和备用模型
+            raise GeminiError(f"Vertex {model} 请求失败: {type(e).__name__}") from None
     try:
-        data = r.json()
+        data = _as_dict(r.json())
     except ValueError:
         data = {}
     if r.status_code != 200:
         # 只报 HTTP 码和错误枚举（如 RESOURCE_EXHAUSTED）：旧 key 方式的错误详情
         # 可能回显请求元数据，凭据不能进日志。
-        status = (data.get("error") or {}).get("status", "")
+        status = _enum(_as_dict(data.get("error")).get("status"))
         raise GeminiError(f"Vertex {model} HTTP {r.status_code} {status}".rstrip())
-    block = (data.get("promptFeedback") or {}).get("blockReason")
+    block = _as_dict(data.get("promptFeedback")).get("blockReason")
     if block:
-        raise GeminiError(f"Vertex {model} 请求被拦截: {block}")
-    cands = data.get("candidates") or []
-    if not cands:
+        raise GeminiError(f"Vertex {model} 请求被拦截: {_enum(block) or '原因不明'}")
+    cands = data.get("candidates")
+    cand = _as_dict(cands[0]) if isinstance(cands, list) and cands else {}
+    if not cand:
         raise GeminiError(f"Vertex {model} 没有返回候选结果")
-    cand = cands[0]
-    finish = cand.get("finishReason", "")
+    finish = cand.get("finishReason")
     if finish != "STOP":
-        raise GeminiError(f"Vertex {model} 未正常结束: finishReason={finish or '空'}")
-    return "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])
-                   if not p.get("thought"))
+        raise GeminiError(f"Vertex {model} 未正常结束: finishReason={_enum(finish) or '空'}")
+    parts = _as_dict(cand.get("content")).get("parts")
+    if not isinstance(parts, list):
+        raise GeminiError(f"Vertex {model} 返回内容格式不对")
+    return "".join(p["text"] for p in parts
+                   if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought"))
+
+
+def _as_dict(x):
+    return x if isinstance(x, dict) else {}
+
+
+def _enum(v):
+    """只放行枚举样子的值（大写字母和下划线），别的一律不回显。"""
+    return v if isinstance(v, str) and re.fullmatch(r"[A-Z_]{1,40}", v) else ""
 
 
 def gemini_json(response_schema, **kwargs):
@@ -323,6 +341,15 @@ PAGE_SCHEMA = {
     "required": ["regions", "missed", "glossary_additions"],
 }
 
+# 备用模型（OpenAI 兼容接口）没有 responseSchema，靠这段说明约束输出
+FALLBACK_SCHEMA_HINT = (
+    "\n只输出一个 JSON 对象，不要任何解释或代码块，结构如下：\n"
+    '{"regions": [{"id": 编号整数, "source": "原文", "translation": "中文译文", '
+    f'"type": {"|".join(UNIT_TYPES)} 之一}}], "missed": [], '
+    '"glossary_additions": [{"source": "原文专名", "target": "译名"}]}\n'
+    "regions 必须按编号 1 到 N 各一条，一个不能少。"
+)
+
 
 def validate_page_result(result, n):
     """regions 的编号必须恰好是 1..n，不缺、不重、不越界，类型合法；
@@ -332,13 +359,17 @@ def validate_page_result(result, n):
     by_id = {}
     for r in result["regions"]:
         rid = r.get("id") if isinstance(r, dict) else None
-        if not isinstance(rid, int) or not 1 <= rid <= n:
-            raise GeminiError(f"编号越界: {rid}")
+        # 报错里只放校验过的编号，不回显模型返回的任意内容；bool 是 int 的子类，要单独排除
+        if isinstance(rid, bool) or not isinstance(rid, int) or not 1 <= rid <= n:
+            raise GeminiError("编号越界或不是整数")
         if rid in by_id:
             raise GeminiError(f"编号重复: {rid}")
         if r.get("type") not in UNIT_TYPES:
-            raise GeminiError(f"编号 {rid} 类型不合法: {r.get('type')}")
-        if r["type"] in TRANSLATE_TYPES and not str(r.get("translation") or "").strip():
+            raise GeminiError(f"编号 {rid} 类型不合法")
+        for key in ("source", "translation"):  # PAGE_SCHEMA 要求两项都有，不需要翻译的类型译文填空字符串
+            if not isinstance(r.get(key), str):
+                raise GeminiError(f"编号 {rid} 的 {key} 缺失或不是字符串")
+        if r["type"] in TRANSLATE_TYPES and not (r.get("translation") or "").strip():
             raise GeminiError(f"编号 {rid} 是 {r['type']} 但译文为空")
         by_id[rid] = r
     missing = [i for i in range(1, n + 1) if i not in by_id]
@@ -399,10 +430,13 @@ def _page_prompt(units, colors, context_text, ask_missed):
 
 
 def translate_units(img_arr, units, colors, context_text, ask_missed=True, max_retries=2):
-    """一次 Gemini 调用翻译整页的单元。返回 (按单元顺序的结果列表, missed, glossary_additions)。"""
+    """一次 Gemini 调用翻译整页的单元。返回 (按单元顺序的结果列表, missed, glossary_additions, 实际用的模型)。
+
+    Gemini 重试用完后，按 TRANSLATE_FALLBACK_MODEL 的顺序改试备用模型，每个一次。备用模型不查漏
+    （missed 的框坐标要按 Gemini 的 0-1000 归一化，别家模型的坐标习惯不同，框错了会把译文贴到别处）。
+    """
     page_bytes, _ = _make_annotated_page(img_arr, [u["box"] for u in units], max_dim=2400)
-    content = [
-        {"type": "text", "text": _page_prompt(units, colors, context_text, ask_missed)},
+    images = [
         {"type": "text", "text": "【整页图（红色数字为编号）】"},
         {"type": "image_url", "image_url": {
             "url": "data:image/png;base64," + base64.b64encode(page_bytes).decode()}},
@@ -410,9 +444,10 @@ def translate_units(img_arr, units, colors, context_text, ask_missed=True, max_r
     for i, u in enumerate(units, 1):
         buf = io.BytesIO()
         Image.fromarray(_crop_bubble(img_arr, u["box"])).save(buf, format="PNG")
-        content.append({"type": "text", "text": f"【编号 {i} 的放大图】"})
-        content.append({"type": "image_url", "image_url": {
+        images.append({"type": "text", "text": f"【编号 {i} 的放大图】"})
+        images.append({"type": "image_url", "image_url": {
             "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}})
+    content = [{"type": "text", "text": _page_prompt(units, colors, context_text, ask_missed)}] + images
 
     last_error = None
     for attempt in range(max_retries):
@@ -427,11 +462,28 @@ def translate_units(img_arr, units, colors, context_text, ask_missed=True, max_r
                 timeout=300,
             )
             regions = validate_page_result(result, len(units))
-            return regions, result.get("missed") or [], result.get("glossary_additions") or []
+            return regions, result.get("missed") or [], result.get("glossary_additions") or [], MODEL
         except GeminiError as e:
             last_error = e
             print(f"     ⚠ Gemini 翻译尝试 {attempt + 1}/{max_retries} 失败: {e}")
-    raise GeminiError(f"Gemini 翻译 {max_retries} 次都失败: {last_error}")
+    gemini_error = GeminiError(f"Gemini 翻译 {max_retries} 次都失败: {last_error}")
+    if not fallback_configured():
+        raise gemini_error
+
+    fb_content = [{"type": "text", "text": _page_prompt(units, colors, context_text, False)}] + images
+    for model in fallback_models():
+        STATS["fallback_calls"] += 1
+        print(f"     ↪ 改用备用模型 {model} ...")
+        try:
+            result = fallback_json([{"role": "user", "content": fb_content}], model=model,
+                                   schema_hint=FALLBACK_SCHEMA_HINT)
+            regions = validate_page_result(result, len(units))
+            additions = result.get("glossary_additions")
+            return regions, [], additions if isinstance(additions, list) else [], model
+        except Exception as e:  # 任何一家出任何错都换下一家；消息只用我们自己的异常文本
+            last_error = e if isinstance(e, (FallbackError, GeminiError)) else type(e).__name__
+            print(f"     ⚠ 备用模型 {model} 失败: {last_error}")
+    raise GeminiError(f"{gemini_error}；备用模型也失败: {last_error}")
 
 
 def _apply_translation(unit, region, skip_words):
@@ -538,28 +590,34 @@ def translate_stage(img_arr, img_b64, page, cfg, prev_pages):
     context_text = build_context_prompt(cfg, prev_pages)
     colors = {k: v["color"] for k, v in analyze_units(img_arr, units, bubbles).items()}
     print(f"  [翻译] {MODEL}，{len(units)} 个单元 ...")
-    regions, missed, additions = translate_units(img_arr, units, colors, context_text, ask_missed=True)
+    regions, missed, additions, used = translate_units(img_arr, units, colors, context_text, ask_missed=True)
     for u, r in zip(units, regions):
         _apply_translation(u, r, cfg["skip_words"])
+    if used != MODEL:
+        page["model"] = used
+        page["fallback_model"] = used
+        page["needs_review"] = [{"text": f"本页由备用模型 {used} 翻译，没有查漏"}]
 
     if missed:
         new_units, review = units_from_missed(missed, img_arr, units, sfx, bubbles, ctd_mask)
-        page["needs_review"] = review
+        page["needs_review"] = page["needs_review"] + review
         print(f"  [查漏] Gemini 报告 {len(missed)} 处，新建单元 {len(new_units)}，待复核 {len(review)}")
         if new_units:
             for k, u in enumerate(new_units, len(units) + 1):
                 u["id"] = k
             all_colors = analyze_units(img_arr, units + new_units, bubbles)
             colors2 = {u["id"]: all_colors[u["id"]]["color"] for u in new_units}
-            regions2, _, additions2 = translate_units(img_arr, new_units, colors2, context_text,
-                                                      ask_missed=False)
+            regions2, _, additions2, used2 = translate_units(img_arr, new_units, colors2, context_text,
+                                                             ask_missed=False)
             for u, r in zip(new_units, regions2):
                 _apply_translation(u, r, cfg["skip_words"])
+            if used2 != MODEL:  # 整页是 Gemini 翻的，只是补漏的几个字用了备用，不算整页备用
+                page["needs_review"].append({"text": f"查漏补的字由备用模型 {used2} 翻译"})
             units = units + new_units
             additions = list(additions) + list(additions2)
 
     page["glossary_additions"] = [{"source": str(g.get("source", "")), "target": str(g.get("target", ""))}
-                                  for g in additions if g.get("source") and g.get("target")]
+                                  for g in additions if isinstance(g, dict) and g.get("source") and g.get("target")]
     page["status"] = store.TRANSLATED
     page["_units"] = units
     for u in units:
@@ -824,7 +882,8 @@ def main():
 
     print(f"\n{'=' * 60}")
     print(f"完成：{results}；失败 {len(failed)} 张；总用时 {time.time() - t_all:.0f}s，"
-          f"Gemini 调用共 {STATS['gemini_calls']} 次")
+          f"Gemini 调用共 {STATS['gemini_calls']} 次"
+          + (f"，备用模型 {STATS['fallback_calls']} 次" if STATS["fallback_calls"] else ""))
     for f in failed:
         print(f"  - {f}（上次成功的图如果有会保留；JSON 标记为 failed，下次重跑）")
     review = []
@@ -833,7 +892,7 @@ def main():
         if pg and pg.get("needs_review"):
             review.append(f"{fname}: " + "、".join(r.get("text") or "?" for r in pg["needs_review"]))
     if review:
-        print("待复核（Gemini 报告有字、但没找到可靠掩膜而保留原图）：")
+        print("待复核（查漏发现的字没找到可靠掩膜而保留原图，或本页用了备用模型）：")
         for line in review:
             print(f"  - {line}")
     if failed:
