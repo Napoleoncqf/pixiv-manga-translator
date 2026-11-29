@@ -235,6 +235,34 @@ venv-pipeline/Scripts/python audit_translations.py "$S"            # 默认对�
 ```
 审查结果写到 `audit_result.json`；拿不到有效审查结果的图判为不合格。
 
+## 网页上传服务（`webapp/`）
+
+手机上传图片或 PDF，本机排队翻译，再取回译图、PDF 或 ZIP。入口有两个：
+
+- 本机：`http://127.0.0.1:8296/`（不需要登录）
+- 网站：`https://isotopebase.com/manga/`（Diary 登录。服务器 `127.0.0.1:18893` 经 SSH 反向隧道连到本机网关 `127.0.0.1:8297`；服务器端部署见 website 仓库 `docs/manga.md`）
+
+```bash
+# 前台跑（开发 / 排错）。会自己拉起 Saber 后端（SABER_HEADLESS=1，只听 127.0.0.1）；
+# --no-private 不开网关和隧道，--no-backend 不托管后端
+venv-pipeline/Scripts/python -m webapp.app --no-private
+
+# 网站入口：先生成网关凭据（DPAPI 加密存在 ~/.local/share/isotope-maintenance/runtime/manga-private.json）
+venv-pipeline/Scripts/python -m webapp.setup_private
+
+# 常驻：注册计划任务 "Isotope Manga Translator"（当前用户登录时启动，失败自动重启）
+pwsh -File webapp/Install-MangaTask.ps1
+Start-ScheduledTask -TaskName 'Isotope Manga Translator'
+```
+
+- 一个任务算一本：多张图按文件名自然排序，PDF 按页序；前几页的译文当后面的上下文。一个 GPU，任务串行。
+- 限制：单次 100 MB、200 页，每张图不超过 6000 万像素；PDF 不能带密码。
+- PDF 拆页时，整页只有一张正向 JPEG/PNG 的直接取原图，其余按 300dpi 渲染（长边封顶 4000）。
+- 结果：`result.zip` 放原尺寸 PNG（没有字或失败的页放原图）；`result.pdf` 用于阅读（JPEG，长边封顶 3000）。
+- 取消：当前页翻完就停；"继续翻译 / 重试失败页"只跑没完成的页，已翻译的页靠 `<页>.json` 续跑，不再调 Gemini。服务重启后没跑完的任务自动接着跑。
+- 显存：队列空 5 分钟后释放 Koharu / LaMa；每页开始前查本机照片小屋（`127.0.0.1:8292`），它在生图就先等。反过来照片小屋并不知道这边在跑，两边同时跑可能显存不够。
+- 数据和日志都在 `webapp-data/`（不进 Git）：`jobs/<任务>/`、`service.log`、`saber-backend.log`、`private-bridge.log`。任务不会自动清理，在页面上删除。
+
 ## 配置项 (.env)
 
 | 变量 | 默认值 | 说明 |
@@ -265,6 +293,15 @@ manga_translator/
 ├── vertex_auth.py              # Vertex 鉴权（ADC / 旧 key）
 ├── audit_translations.py       # 对比原图审查译图
 ├── download_pixiv.py           # Pixiv 下载
+├── webapp/                     # 网页上传服务（venv-pipeline）
+│   ├── app.py                  # FastAPI 入口：接口、网关校验、启动隧道和后端
+│   ├── jobs.py                 # 任务落盘、排队、逐页调用 process_page、出 PDF / ZIP
+│   ├── pdf_io.py               # 文件类型识别、PDF 拆页与拼回
+│   ├── private_access.py       # DPAPI 凭据、网关入口、SSH 反向隧道
+│   ├── backend.py / winjob.py  # 托管 Saber 后端；子进程随服务退出
+│   ├── setup_private.py        # 生成凭据、输出 nginx include
+│   ├── static/index.html       # 手机网页
+│   └── *.ps1                   # 常驻计划任务
 ├── requirements-pipeline.txt   # venv-pipeline 依赖
 ├── requirements-gpu.txt / requirements-cpu.txt   # 后端 venv 依赖
 ├── tests/                      # 单元测试
@@ -288,7 +325,7 @@ manga_translator/
 ```bash
 venv-pipeline/Scripts/python -m unittest discover tests
 ```
-覆盖：Gemini 响应处理（截断 / 拦截 / HTTP 错误）、结果校验、单元生成与阅读顺序、掩膜 RLE、分级擦除（掩膜外像素不变）、LaMa 非 8 倍数尺寸、续跑判定、上下文只取前序页、漏检处理、排版方向。
+覆盖：Gemini 响应处理（截断 / 拦截 / HTTP 错误）、结果校验、单元生成与阅读顺序、掩膜 RLE、分级擦除（掩膜外像素不变）、LaMa 非 8 倍数尺寸、续跑判定、上下文只取前序页、漏检处理、排版方向；网页服务（翻译用替身）：队列、PDF 拆页与拼回、取消 / 重试 / 重启续跑、上传校验、网关与写请求校验、文件路径白名单。
 
 ## 已知限制
 

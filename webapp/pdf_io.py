@@ -57,25 +57,29 @@ def extract_pages(pdf_path, out_dir, *, dpi=RENDER_DPI, max_side=MAX_SIDE):
 
 
 def _embedded_image(doc, page, out_dir, stem, max_side):
-    if page.rotation:
+    """页面看上去就是这一张图时才直接取原图；有任何别的东西（文字、线条、批注、裁切、遮罩）都走渲染。"""
+    if page.rotation or page.cropbox != page.mediabox:
+        return None
+    images = page.get_images(full=True)   # 只读 PDF 字典，不解码：超大图在这里就挡掉
+    if len(images) != 1 or images[0][1] or max(images[0][2], images[0][3]) > max_side:
         return None
     infos = page.get_image_info(xrefs=True)
-    if len(infos) != 1 or not infos[0].get("xref"):
+    if len(infos) != 1 or infos[0].get("xref") != images[0][0]:
         return None
     info = infos[0]
-    covered = pymupdf.Rect(info["bbox"]) & page.rect
-    if covered.get_area() < 0.9 * page.rect.get_area():
+    bbox, area = pymupdf.Rect(info["bbox"]), page.rect.get_area()
+    if (bbox & page.rect).get_area() < 0.98 * area or bbox.get_area() > 1.02 * area:   # 有页边距，或被页面裁掉一截
         return None
     a, b, c, d, _, _ = info["transform"]
     if a <= 0 or d <= 0 or abs(b) > 1e-3 or abs(c) > 1e-3:
         return None
+    if page.get_text("text").strip() or page.get_drawings() or page.first_annot is not None:
+        return None
     xref = info["xref"]
-    if doc.xref_get_key(xref, "SMask")[0] != "null" or doc.xref_get_key(xref, "Decode")[0] != "null":
+    if any(doc.xref_get_key(xref, k)[0] != "null" for k in ("SMask", "Mask", "Decode", "ImageMask")):
         return None
     img = doc.extract_image(xref)
     if img.get("ext") not in ("jpeg", "png") or img.get("smask") or img.get("colorspace") not in (1, 3):
-        return None
-    if max(img["width"], img["height"]) > max_side:
         return None
     name = f"{stem}.{'jpg' if img['ext'] == 'jpeg' else 'png'}"
     path = out_dir / name

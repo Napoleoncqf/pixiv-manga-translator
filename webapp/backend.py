@@ -33,6 +33,7 @@ class SaberBackend:
         self.check_every = check_every
         self.start_timeout = start_timeout
         self.proc: subprocess.Popen | None = None
+        self._tree: list[psutil.Process] = []   # 自己拉起的进程树（启动器先退出时也能找到真正的 python）
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -53,11 +54,23 @@ class SaberBackend:
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         log.info("已启动 Saber 后端（PID %s）", self.proc.pid)
 
+    def _remember_tree(self):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            root = psutil.Process(self.proc.pid)
+            found = [root] + root.children(recursive=True)
+        except psutil.Error:
+            return
+        self._tree += [p for p in found if p not in self._tree]
+
     def _run(self):
         failures = 0
         while not self.stop_event.is_set():
+            self._remember_tree()
             if not self.alive():
                 if self.proc is None or self.proc.poll() is not None:
+                    self._kill_ours()   # 启动器没了但子进程可能还在：先清掉再重启
                     try:
                         self._spawn()
                     except OSError:
@@ -75,6 +88,7 @@ class SaberBackend:
     def _wait_ready(self):
         waited = 0.0
         while waited < self.start_timeout and not self.stop_event.is_set():
+            self._remember_tree()
             if self.alive():
                 return True
             if self.proc is not None and self.proc.poll() is not None:
@@ -85,13 +99,9 @@ class SaberBackend:
 
     def _kill_ours(self):
         """只结束自己拉起的那棵进程树（venv 启动器 + 真正的 python）。"""
-        if self.proc is None or self.proc.poll() is not None:
-            return
-        try:
-            root = psutil.Process(self.proc.pid)
-            procs = root.children(recursive=True) + [root]
-        except psutil.NoSuchProcess:
-            return
+        self._remember_tree()
+        procs = [p for p in self._tree if p.is_running()]
+        self._tree = []
         for p in procs:
             try:
                 p.terminate()
@@ -103,6 +113,8 @@ class SaberBackend:
                 p.kill()
             except psutil.NoSuchProcess:
                 pass
+        _, still = psutil.wait_procs(alive, timeout=5)
+        self._tree = still   # 确认结束了才忘掉；还活着的下次接着清
 
     def stop(self):
         self.stop_event.set()

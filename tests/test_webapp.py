@@ -116,6 +116,7 @@ class Base(unittest.TestCase):
 
     def manager(self, start=True, **kw):
         kw.setdefault("gpu_busy", lambda: False)
+        kw.setdefault("backend_ready", lambda: True)
         kw.setdefault("idle_release", None)
         kw.setdefault("poll", 0.02)
         self.mgr = J.JobManager(self.tmp / "data", self.tr, **kw)
@@ -158,6 +159,28 @@ class PdfIoTests(Base):
         self.assertEqual(pages[0][0], "p001.png")       # 内嵌图超过上限，改为渲染
         with Image.open(self.tmp / "pages" / "p001.png") as im:
             self.assertLessEqual(max(im.size), 500)
+
+    def test_pages_with_anything_besides_the_image_are_rendered(self):
+        """整页图上叠了文字 / 线条 / 批注，或页面被裁切、图片超出页面：都不能直接取原图。"""
+        src = self.tmp / "mixed.pdf"
+        doc = pymupdf.open()
+        rects = {"overflow": pymupdf.Rect(-40, -60, 440, 660), "margin": pymupdf.Rect(8, 12, 392, 588)}
+        for kind in ("text", "line", "annot", "crop", "overflow", "margin", "clean"):
+            p = doc.new_page(width=400, height=600)
+            rect = rects.get(kind, p.rect)
+            p.insert_image(rect, stream=jpeg_bytes())
+            if kind == "text":
+                p.insert_text((50, 100), "overlay")
+            elif kind == "line":
+                p.draw_line((0, 0), (400, 600))
+            elif kind == "annot":
+                p.add_text_annot((50, 50), "note")
+            elif kind == "crop":
+                p.set_cropbox(pymupdf.Rect(0, 0, 300, 600))
+        doc.save(str(src))
+        doc.close()
+        names = [n for n, _ in pdf_io.extract_pages(src, self.tmp / "pages")]
+        self.assertEqual([n.split(".")[1] for n in names], ["png"] * 6 + ["jpg"])
 
     def test_build_pdf_page_sizes(self):
         a, b = self.tmp / "a.png", self.tmp / "b.png"
@@ -286,7 +309,11 @@ class JobFlowTests(Base):
             j["status"] = J.RUNNING
             j["pages"][0]["status"] = J.PAGE_RUNNING
             m._save(j)
-        m2 = J.JobManager(self.tmp / "data", self.tr, gpu_busy=lambda: False, idle_release=None, poll=0.02)
+        with self.assertRaises(RuntimeError):      # 同一数据目录不能开第二个服务
+            J.JobManager(self.tmp / "data", self.tr)
+        m.stop()
+        m2 = J.JobManager(self.tmp / "data", self.tr, gpu_busy=lambda: False, backend_ready=lambda: True,
+                          idle_release=None, poll=0.02)
         j2 = m2.get(job["id"])
         self.assertEqual(j2["status"], J.QUEUED)
         self.assertEqual(j2["pages"][0]["status"], J.PENDING)
@@ -311,6 +338,140 @@ class JobFlowTests(Base):
         job = m.create(self.images("1.png"))
         self.wait_status(job["id"], J.DONE)
         self.assertIsNone(m.get(job["id"])["waiting"])
+
+    def test_waits_for_backend_then_gives_up_waiting(self):
+        ready = {"n": 3}
+
+        def backend_ready():
+            ready["n"] -= 1
+            return ready["n"] < 0
+
+        m = self.manager(backend_ready=backend_ready)
+        job = m.create(self.images("1.png"))
+        wait_until(lambda: (m.get(job["id"])["waiting"] or "").startswith("Saber"))
+        self.wait_status(job["id"], J.DONE)
+        self.mgr.stop()
+        self.mgr = None
+        m2 = self.manager(backend_ready=lambda: False, backend_wait=0)   # 等够了就照常翻译
+        job = m2.create(self.images("2.png"))
+        self.wait_status(job["id"], J.DONE)
+
+    def test_cancel_during_last_page_is_honoured(self):
+        self.tr.gate = threading.Event()
+        m = self.manager()
+        job = m.create(self.images("1.png"))
+        self.assertTrue(self.tr.started.wait(5))
+        m.cancel(job["id"])
+        self.tr.gate.set()
+        done = self.wait_status(job["id"], J.CANCELLED)
+        self.assertEqual(done["pages"][0]["status"], "rendered")
+        self.assertEqual(done["outputs"], [])
+        m.retry(job["id"])                 # 继续：不重翻，只补出结果
+        done = self.wait_status(job["id"], J.DONE)
+        self.assertEqual(self.tr.calls, ["p001"])
+        self.assertEqual(done["outputs"], ["pdf", "zip"])
+
+    def test_cancel_refused_while_building_outputs(self):
+        gate, entered = threading.Event(), threading.Event()
+        real = pdf_io.build_pdf
+
+        def slow_build(*a, **kw):
+            entered.set()
+            gate.wait(5)
+            return real(*a, **kw)
+
+        with patch.object(J.pdf_io, "build_pdf", slow_build):
+            m = self.manager()
+            job = m.create(self.images("1.png"))
+            self.assertTrue(entered.wait(5))
+            with self.assertRaises(J.JobError) as cm:
+                m.cancel(job["id"])
+            self.assertEqual(cm.exception.status, 409)
+            gate.set()
+            self.assertEqual(self.wait_status(job["id"], J.DONE)["outputs"], ["pdf", "zip"])
+
+    def test_user_action_reverted_when_state_cannot_be_saved(self):
+        m = self.manager(start=False)
+        job = m.create(self.images("1.png"))
+        with patch.object(J, "_write_json", side_effect=OSError("disk full")):
+            with self.assertRaises(J.JobError) as cm:
+                m.cancel(job["id"])
+        self.assertEqual(cm.exception.status, 500)
+        self.assertEqual(m.get(job["id"])["status"], J.QUEUED)
+        self.assertIn(job["id"], m._queue)
+
+    def test_lock_released_when_stopped_from_another_thread(self):
+        m = self.manager()
+        t = threading.Thread(target=m.stop)
+        t.start()
+        t.join(10)
+        self.mgr = J.JobManager(self.tmp / "data", self.tr, gpu_busy=lambda: False, backend_ready=lambda: True,
+                                idle_release=None, poll=0.02)
+
+    def test_cancel_between_dequeue_and_claim(self):
+        m = self.manager(start=False)
+        job = m.create(self.images("1.png"))
+        with m._cond:
+            m._queue.popleft()              # 模拟 worker 刚出队、还没改状态
+        self.assertEqual(m.cancel(job["id"])["status"], J.CANCELLED)
+
+    def test_retry_hides_old_outputs_until_rebuilt(self):
+        self.tr.fail = {"p002"}
+        m = self.manager(start=False)
+        job = m.create(self.images("1.png", "2.png"))
+        m.start()
+        self.assertEqual(self.wait_status(job["id"], J.DONE)["outputs"], ["pdf", "zip"])
+        self.tr.fail = set()
+        self.tr.gate = threading.Event()
+        self.tr.started.clear()
+        self.assertEqual(m.retry(job["id"])["outputs"], [])
+        self.assertTrue(self.tr.started.wait(5))
+        self.assertEqual(m.get(job["id"])["outputs"], [])
+        self.tr.gate.set()
+        self.assertEqual(self.wait_status(job["id"], J.DONE)["outputs"], ["pdf", "zip"])
+
+    def test_delete_keeps_job_when_files_are_in_use(self):
+        m = self.manager()
+        job = m.create(self.images("1.png"))
+        self.wait_status(job["id"], J.DONE)
+        with patch("webapp.jobs.os.replace", side_effect=PermissionError("in use")):
+            with self.assertRaises(J.JobError) as cm:
+                m.delete(job["id"])
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(m.get(job["id"])["status"], J.DONE)
+        self.assertTrue(m.job_dir(job["id"]).exists())
+
+    def test_half_deleted_dirs_are_cleaned_on_start(self):
+        leftover = self.tmp / "data" / "jobs" / ".deleted-20260101-000000-abcdef-123456"
+        leftover.mkdir(parents=True)
+        (leftover / "x.png").write_bytes(b"x")
+        self.manager(start=False)
+        self.assertFalse(leftover.exists())
+
+    def test_release_error_does_not_kill_worker(self):
+        def boom():
+            raise RuntimeError("CUDA error")
+
+        self.tr.release = boom
+        self.tr._loaded = True
+        m = self.manager(idle_release=0)
+        time.sleep(0.2)
+        self.assertTrue(m.busy()["worker_alive"])
+        job = m.create(self.images("1.png"))
+        self.wait_status(job["id"], J.DONE)
+
+    def test_secrets_redacted_from_page_errors(self):
+        class Leaky(FakeTranslator):
+            def translate_page(self, img_path, output_dir, stems, cfg):
+                raise ConnectionError("HTTPSConnectionPool: /models/x:generateContent?key=AIzaSECRET123&alt=json")
+
+        self.tr = Leaky()
+        m = self.manager()
+        job = m.create(self.images("1.png"))
+        done = self.wait_status(job["id"], J.FAILED)
+        self.assertNotIn("SECRET", json.dumps(done))
+        self.assertIn("key=***", done["pages"][0]["error"])
+        self.assertNotIn("SECRET", (m.job_dir(job["id"]) / "job.json").read_text(encoding="utf-8"))
 
     def test_cancel_while_waiting_for_gpu(self):
         m = self.manager(gpu_busy=lambda: True)
@@ -415,6 +576,15 @@ class AppTests(Base):
             r = self.upload(c, headers={"X-Manga-Action": "1", "Origin": "http://testserver"})
             self.assertEqual(r.status_code, 200)
 
+    def test_gemini_status_rechecked_until_configured(self):
+        answers = iter([False, True])
+        m = self.manager(start=False)
+        app = create_app(m, auth_ready=lambda: next(answers))
+        with TestClient(app) as c:
+            self.assertFalse(c.get("/api/state").json()["service"]["gemini"])
+            self.assertTrue(c.get("/api/state").json()["service"]["gemini"])
+            self.assertTrue(c.get("/api/state").json()["service"]["gemini"])   # 配好后缓存，不再查
+
     def test_unknown_host_rejected(self):
         with self.client(base="http://evil.example") as c:
             self.assertEqual(c.get("/api/state").status_code, 400)
@@ -515,6 +685,35 @@ class BackendTests(Base):
         b._kill_ours()
         self.assertIsNotNone(b.proc.poll())
         self.assertFalse(grandchild.is_running() and grandchild.status() != psutil.STATUS_ZOMBIE)
+
+    def test_kills_remembered_child_after_launcher_exits(self):
+        import subprocess
+        import sys
+        import psutil
+        from webapp.backend import SaberBackend
+        b = SaberBackend(self.tmp, self.tmp, port=1)
+        launcher = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']);"
+                    " time.sleep(1.5)")
+        b.proc = subprocess.Popen([sys.executable, "-c", launcher])
+
+        def sleeper():   # venv 的 python.exe 本身是启动器，树里会多几层；按命令行找真正长活的那个（最深的）
+            found = None
+            for p in psutil.Process(b.proc.pid).children(recursive=True):
+                try:
+                    if p.cmdline()[-1:] == ["import time; time.sleep(60)"]:
+                        found = p
+                except psutil.Error:
+                    pass
+            return found
+
+        wait_until(sleeper)
+        b._remember_tree()
+        child = sleeper()
+        self.assertIn(child, b._tree)
+        b.proc.wait(10)                     # 启动器先退出，真正的进程还活着
+        self.assertTrue(child.is_running())
+        b._kill_ours()
+        wait_until(lambda: not child.is_running() or child.status() == psutil.STATUS_ZOMBIE)
 
     def test_does_not_spawn_when_port_in_use(self):
         from webapp.backend import SaberBackend

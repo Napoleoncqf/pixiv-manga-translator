@@ -11,6 +11,7 @@ import hmac
 import logging
 import os
 import socket
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -119,7 +120,8 @@ def create_app(manager: JobManager, *, private_access=None, gateway_port=None, b
         return JSONResponse({"detail": str(exc)}, status_code=exc.status)
 
     def gemini():
-        if gemini_ready["value"] is None:
+        # 只缓存"已配置"：没配好时每次都重新查（比如服务账号 JSON 后补上）。.env 只在启动时读，改了它要重启
+        if not gemini_ready["value"]:
             try:
                 gemini_ready["value"] = bool(auth_ready() if auth_ready else manager.translator.auth_ready())
             except Exception:
@@ -207,10 +209,17 @@ def main():
     args = parser.parse_args()
 
     os.chdir(REPO_ROOT)  # translate_manga 的 .env、字体路径都相对仓库根目录
+    # process_page 会打印原文 / 译文；控制台是 GBK 时遇到 ♪♥ 会抛 UnicodeEncodeError，整页白翻
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    from dotenv import load_dotenv
+    load_dotenv(REPO_ROOT / ".env")  # Vertex 配置；不先加载的话 Gemini 状态要等第一次翻译才准
     from webapp.winjob import bind_children_to_this_process
     bind_children_to_this_process()  # SSH 隧道、Saber 后端随本服务一起结束
-    manager = JobManager(args.data)
     private_access = bridge = backend = None
     if not args.no_private:
         from webapp.private_access import PrivateBridge, load_private_access
@@ -222,6 +231,7 @@ def main():
     if not args.no_backend:
         from webapp.backend import SaberBackend
         backend = SaberBackend(REPO_ROOT, Path(args.data), port=SABER_PORT)
+    manager = JobManager(args.data, backend_ready=backend.alive if backend else (lambda: port_open(SABER_PORT)))
     app = create_app(manager, private_access=private_access,
                      gateway_port=args.port + 1 if private_access else None, bridge=bridge, backend=backend)
 

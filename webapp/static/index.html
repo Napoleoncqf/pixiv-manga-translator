@@ -164,7 +164,7 @@ h2 { font-size: 15px; color: var(--ink-2); font-weight: 600; margin: 26px 2px 10
 "use strict";
 const $ = (id) => document.getElementById(id);
 const SEC_PER_PAGE = 50;
-const S = { state: null, detail: null, detailId: null, files: [], uploading: false, offline: false,
+const S = { state: null, detail: null, detailId: null, files: [], uploading: false, offline: false, seq: 0,
             view: { idx: 0, which: "t" }, timer: null, thumbs: new Map() };
 
 function h(tag, props, ...kids) {
@@ -236,7 +236,8 @@ function renderService() {
   const s = S.state && S.state.service;
   if (S.offline) { cls = "bad"; text = "离线"; msg = "翻译服务离线：家里电脑可能关机、断网，或服务正在重启。已有的任务不会丢，恢复后自动继续。"; }
   else if (s) {
-    if (!s.gemini) { cls = "bad"; text = "Gemini 未配置"; msg = "本机没有配置 Gemini（Vertex）鉴权，翻译会失败。"; }
+    if (s.worker_alive === false) { cls = "bad"; text = "翻译线程已停"; msg = "本机翻译线程意外停止，新任务不会开始。需要在电脑上重启漫画翻译服务。"; }
+    else if (!s.gemini) { cls = "bad"; text = "Gemini 未配置"; msg = "本机没有配置 Gemini（Vertex）鉴权，翻译会失败。"; }
     else if (!s.backend) { cls = "warn"; text = "后端启动中"; msg = "Saber 后端还没就绪，任务会在它起来后照常进行。"; warn = true; }
     else if (s.running) { cls = "ok"; text = "翻译中"; }
     else { cls = "ok"; text = "在线"; }
@@ -491,13 +492,18 @@ function stepViewer(d) {
 // ── 轮询 ──
 async function refresh() {
   clearTimeout(S.timer);
+  const seq = ++S.seq, want = S.detailId;   // 轮询、点击、切回前台都会调；只认最新一次的结果
   try {
-    S.state = await api("api/state");
-    if (S.detailId) {
-      try { S.detail = await api(`api/jobs/${S.detailId}`); }
-      catch (e) { if (e.status === 404) { closeDetail(); } else throw e; }
+    const state = await api("api/state");
+    const detail = want ? await api(`api/jobs/${want}`).catch((e) => { if (e.status === 404) return null; throw e; }) : null;
+    if (seq !== S.seq) return;
+    S.state = state;
+    if (want && want === S.detailId) {
+      if (detail === null) { closeDetail(); } else { S.detail = detail; }
     }
-  } catch (e) { /* 离线横幅已处理 */ }
+  } catch (e) {
+    if (seq !== S.seq) return;   /* 离线横幅已处理 */
+  }
   renderService();
   updateTitle();
   if (S.detailId) renderDetail(); else renderJobs();
