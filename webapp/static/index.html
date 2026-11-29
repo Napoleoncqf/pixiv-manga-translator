@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#f5f1ea" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
+<title>漫画翻译</title>
+<style>
+:root {
+  --paper: #f5f1ea; --card: #fffdf9; --ink: #1f1d1a; --ink-2: #5d5850; --ink-3: #8f887d;
+  --line: #e3ddd2; --accent: #c4402e; --accent-soft: #f6dfd9; --ok: #2f7a57; --ok-soft: #dcefe5;
+  --warn: #9a6a12; --warn-soft: #f5ead2; --shadow: 0 1px 2px rgba(40,30,20,.06), 0 4px 16px rgba(40,30,20,.05);
+  --radius: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #171614; --card: #211f1c; --ink: #f0ebe3; --ink-2: #bdb5a9; --ink-3: #8a8378;
+    --line: #35312c; --accent: #e5654f; --accent-soft: #3c2420; --ok: #5fbf8f; --ok-soft: #1f3329;
+    --warn: #e0b45a; --warn-soft: #3a2f1a; --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 15px/1.55 -apple-system, "PingFang SC", "Segoe UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+.wrap { max-width: 760px; margin: 0 auto; padding: 18px 16px 48px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 18px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: .02em; }
+h1 small { font-size: 13px; color: var(--ink-3); font-weight: 400; margin-left: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; padding: 4px 10px; border-radius: 999px;
+  background: var(--card); border: 1px solid var(--line); color: var(--ink-2); white-space: nowrap; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+.chip.ok .dot { background: var(--ok); } .chip.bad .dot { background: var(--accent); } .chip.warn .dot { background: var(--warn); }
+.banner { border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; font-size: 14px;
+  background: var(--accent-soft); color: var(--accent); }
+.banner.warn { background: var(--warn-soft); color: var(--warn); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.drop { padding: 22px 18px; text-align: center; border-style: dashed; border-width: 1.5px; transition: border-color .15s, background .15s; }
+.drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.drop p { margin: 6px 0 0; color: var(--ink-3); font-size: 13px; }
+.btn { border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 16px; font-weight: 500; }
+.btn:hover { border-color: var(--ink-3); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { filter: brightness(1.05); }
+.btn.ghost { background: transparent; }
+.btn.danger { color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.big { padding: 12px 22px; font-size: 16px; }
+.picked { margin-top: 14px; display: none; gap: 10px; align-items: center; justify-content: center; flex-wrap: wrap; }
+.picked.show { display: flex; }
+.picked span { color: var(--ink-2); font-size: 14px; }
+.bar { height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+.bar.ok > i { background: var(--ok); }
+.upbar { margin-top: 14px; display: none; } .upbar.show { display: block; }
+.upbar small { display: block; margin-top: 6px; color: var(--ink-3); font-size: 12.5px; }
+.err { color: var(--accent); font-size: 13.5px; margin-top: 10px; min-height: 0; }
+h2 { font-size: 15px; color: var(--ink-2); font-weight: 600; margin: 26px 2px 10px; }
+.jobs { display: grid; gap: 10px; }
+.job { padding: 14px 16px; display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; cursor: pointer; text-align: left; width: 100%; }
+.job:hover { border-color: var(--ink-3); }
+.job .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job .meta { grid-column: 1 / -1; color: var(--ink-3); font-size: 13px; }
+.job .bar { grid-column: 1 / -1; margin-top: 6px; }
+.badge { font-size: 12px; padding: 2px 9px; border-radius: 999px; background: var(--line); color: var(--ink-2); align-self: center; white-space: nowrap; }
+.badge.run { background: var(--accent-soft); color: var(--accent); }
+.badge.ok { background: var(--ok-soft); color: var(--ok); }
+.badge.bad { background: var(--accent); color: #fff; }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.empty { text-align: center; color: var(--ink-3); padding: 28px 0; font-size: 14px; }
+.back { border: 0; background: none; padding: 6px 0; color: var(--ink-2); font-size: 14px; }
+.dhead { padding: 16px; }
+.dhead h3 { margin: 0 0 4px; font-size: 17px; word-break: break-all; }
+.dhead .meta { color: var(--ink-3); font-size: 13px; }
+.dhead .bar { margin: 12px 0 4px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.actions a.btn { text-decoration: none; color: inherit; }
+.actions a.btn.primary { color: #fff; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; margin-top: 14px; }
+.thumb { position: relative; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden; border: 1px solid var(--line);
+  background: var(--card); padding: 0; display: block; width: 100%; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb .ph { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-3); font-size: 13px; }
+.thumb .tag { position: absolute; left: 6px; bottom: 6px; font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  background: rgba(0,0,0,.6); color: #fff; }
+.thumb .tag.bad { background: var(--accent); }
+.thumb .num { position: absolute; right: 6px; top: 6px; font-size: 11px; padding: 0 6px; border-radius: 6px; background: rgba(0,0,0,.45); color: #fff; }
+.thumb.running { outline: 2px solid var(--accent); outline-offset: -2px; }
+.viewer { position: fixed; inset: 0; background: #0d0c0b; color: #eee; display: none; flex-direction: column; z-index: 10; }
+.viewer.show { display: flex; }
+.vtop, .vbot { display: flex; align-items: center; gap: 8px; padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); }
+.vbot { padding-bottom: max(10px, env(safe-area-inset-bottom)); justify-content: center; flex-wrap: wrap; }
+.vtop .t { flex: 1; font-size: 14px; color: #bbb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vbtn { background: rgba(255,255,255,.1); border: 0; color: #eee; border-radius: 9px; padding: 8px 14px; }
+.vbtn.on { background: #eee; color: #111; }
+.vimg { flex: 1; min-height: 0; position: relative; touch-action: pan-y pinch-zoom; }
+.vimg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.vnote { font-size: 13px; color: #e8b4a8; padding: 0 14px 4px; text-align: center; }
+.seg { display: inline-flex; background: rgba(255,255,255,.1); border-radius: 10px; padding: 3px; }
+.seg button { border: 0; background: none; color: #ccc; padding: 6px 14px; border-radius: 8px; }
+.seg button.on { background: #eee; color: #111; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>漫画翻译<small>日 → 中</small></h1>
+    <span class="chip" id="svc"><span class="dot"></span><span>连接中…</span></span>
+  </header>
+  <div class="banner hidden" id="banner"></div>
+
+  <main id="home">
+    <section class="card drop" id="drop">
+      <input type="file" id="file" class="hidden" multiple accept="image/jpeg,image/png,image/webp,application/pdf,.pdf">
+      <button class="btn primary big" id="pick">选择图片或 PDF</button>
+      <p id="hint">可以多选图片（按文件名排序当作一本），或者一个 PDF。</p>
+      <div class="picked" id="picked"><span id="pickedText"></span>
+        <button class="btn primary" id="go">开始翻译</button>
+        <button class="btn ghost" id="clear">重选</button>
+      </div>
+      <div class="upbar" id="upbar"><div class="bar"><i id="upfill"></i></div><small id="uptext"></small></div>
+      <div class="err" id="uperr"></div>
+    </section>
+    <h2>任务</h2>
+    <div class="jobs" id="jobs"><div class="empty">还没有任务</div></div>
+  </main>
+
+  <main id="detail" class="hidden">
+    <button class="back" id="back">← 全部任务</button>
+    <section class="card dhead">
+      <h3 id="dname"></h3>
+      <div class="meta" id="dmeta"></div>
+      <div class="bar" id="dbar"><i></i></div>
+      <div class="meta" id="dnote"></div>
+      <div class="actions" id="dact"></div>
+      <div class="err" id="derr"></div>
+    </section>
+    <div class="grid" id="grid"></div>
+  </main>
+</div>
+
+<div class="viewer" id="viewer">
+  <div class="vtop">
+    <button class="vbtn" id="vclose">关闭</button>
+    <span class="t" id="vtitle"></span>
+    <div class="seg" id="vseg"><button data-v="t" class="on">译图</button><button data-v="o">原图</button></div>
+  </div>
+  <div class="vimg" id="vimgbox"><img id="vimg" alt=""></div>
+  <div class="vnote" id="vnote"></div>
+  <div class="vbot">
+    <button class="vbtn" id="vprev">上一页</button>
+    <button class="vbtn" id="vnext">下一页</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const SEC_PER_PAGE = 50;
+const S = { state: null, detail: null, detailId: null, files: [], uploading: false, offline: false,
+            view: { idx: 0, which: "t" }, timer: null, thumbs: new Map() };
+
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k);
+  return e;
+}
+
+class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: { "Accept": "application/json" }, credentials: "same-origin" };
+  if (init.method !== "GET") init.headers["X-Manga-Action"] = "1";
+  let r;
+  try { r = await fetch(path, init); } catch (e) { setOffline(true); throw new ApiError("连不上服务", 0); }
+  if ([502, 503, 504].includes(r.status)) { setOffline(true); throw new ApiError("翻译服务离线", r.status); }
+  setOffline(false);
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* 非 JSON */ }
+  if (!r.ok) throw new ApiError((data && data.detail) || `请求失败（${r.status}）`, r.status);
+  return data;
+}
+
+function setOffline(v) {
+  if (S.offline === v) return;
+  S.offline = v;
+  renderService();
+}
+
+function fmtMB(n) { return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + " MB"; }
+function fmtDur(sec) {
+  if (sec < 90) return "不到 2 分钟";
+  const m = Math.round(sec / 60);
+  return m < 60 ? `约 ${m} 分钟` : `约 ${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+function fmtTime(ts) {
+  const d = new Date(ts * 1000), now = new Date();
+  const hm = d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === now.toDateString() ? `今天 ${hm}` : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+const ACTIVE = ["queued", "preparing", "running"];
+
+function jobStatus(j) {
+  if (j.status === "queued") return { text: j.queue_position > 1 ? `排队第 ${j.queue_position}` : "排队中", cls: "" };
+  if (j.status === "preparing") return { text: "拆分 PDF", cls: "run" };
+  if (j.status === "running") return { text: j.cancelling ? "取消中" : `${j.done}/${j.total}`, cls: "run" };
+  if (j.status === "done") return j.failed ? { text: `完成 · ${j.failed} 页失败`, cls: "warn" } : { text: "完成", cls: "ok" };
+  if (j.status === "failed") return { text: "失败", cls: "bad" };
+  return { text: "已取消", cls: "" };
+}
+
+function jobMeta(j) {
+  const parts = [fmtTime(j.created), `${j.total} 页`];
+  if (ACTIVE.includes(j.status)) {
+    const left = Math.max(0, j.total - j.done);
+    if (left) parts.push(`剩余${fmtDur(left * (j.seconds_per_page || SEC_PER_PAGE))}`);
+  } else if (j.seconds_per_page) parts.push(`每页 ${Math.round(j.seconds_per_page)} 秒`);
+  return parts.join(" · ");
+}
+
+function renderService() {
+  const chip = $("svc"), label = chip.lastElementChild, banner = $("banner");
+  let cls = "", text = "连接中…", msg = "", warn = false;
+  const s = S.state && S.state.service;
+  if (S.offline) { cls = "bad"; text = "离线"; msg = "翻译服务离线：家里电脑可能关机、断网，或服务正在重启。已有的任务不会丢，恢复后自动继续。"; }
+  else if (s) {
+    if (!s.gemini) { cls = "bad"; text = "Gemini 未配置"; msg = "本机没有配置 Gemini（Vertex）鉴权，翻译会失败。"; }
+    else if (!s.backend) { cls = "warn"; text = "后端启动中"; msg = "Saber 后端还没就绪，任务会在它起来后照常进行。"; warn = true; }
+    else if (s.running) { cls = "ok"; text = "翻译中"; }
+    else { cls = "ok"; text = "在线"; }
+  }
+  chip.className = "chip " + cls;
+  label.textContent = text;
+  banner.textContent = msg;
+  banner.className = "banner" + (warn ? " warn" : "") + (msg ? "" : " hidden");
+}
+
+function renderJobs() {
+  const box = $("jobs");
+  const jobs = (S.state && S.state.jobs) || [];
+  box.replaceChildren();
+  if (!jobs.length) { box.append(h("div", { class: "empty" }, "还没有任务")); return; }
+  for (const j of jobs) {
+    const st = jobStatus(j);
+    const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
+    const card = h("button", { class: "card job", onclick: () => openDetail(j.id) },
+      h("span", { class: "name" }, j.name),
+      h("span", { class: "badge " + st.cls }, st.text),
+      h("span", { class: "meta" }, j.waiting || j.error || jobMeta(j)));
+    if (ACTIVE.includes(j.status)) {
+      const bar = h("div", { class: "bar" }, h("i"));
+      bar.firstChild.style.width = pct + "%";
+      card.append(bar);
+    }
+    box.append(card);
+  }
+}
+
+function updateTitle() {
+  const run = ((S.state && S.state.jobs) || []).find((j) => j.status === "running");
+  document.title = run ? `(${run.done}/${run.total}) 漫画翻译` : "漫画翻译";
+}
+
+// ── 上传 ──
+function pickFiles(list) {
+  $("uperr").textContent = "";
+  const files = Array.from(list || []);
+  if (!files.length) return;
+  const pdfs = files.filter((f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name));
+  const lim = (S.state && S.state.limits) || { max_pages: 200, max_upload_mb: 100 };
+  const size = files.reduce((a, f) => a + f.size, 0);
+  let err = "";
+  if (pdfs.length && files.length > 1) err = "PDF 一次只能传一个，也不能和图片混在一起。";
+  else if (files.length > lim.max_pages) err = `一次最多 ${lim.max_pages} 张图片。`;
+  else if (size > lim.max_upload_mb * 1048576) err = `总共 ${fmtMB(size)}，单次最多 ${lim.max_upload_mb} MB。`;
+  if (err) { $("uperr").textContent = err; resetPick(); return; }
+  S.files = files;
+  $("pickedText").textContent = (pdfs.length ? `PDF：${files[0].name}` : `${files.length} 张图片`) + ` · ${fmtMB(size)}`;
+  $("picked").classList.add("show");
+  $("pick").classList.add("hidden");
+}
+
+function resetPick() {
+  S.files = [];
+  $("file").value = "";
+  $("picked").classList.remove("show");
+  $("pick").classList.remove("hidden");
+}
+
+function upload() {
+  if (!S.files.length || S.uploading) return;
+  const fd = new FormData();
+  for (const f of S.files) fd.append("files", f, f.name);
+  const xhr = new XMLHttpRequest();
+  S.uploading = true;
+  $("go").disabled = $("clear").disabled = true;
+  $("upbar").classList.add("show");
+  $("uperr").textContent = "";
+  const total = S.files.reduce((a, f) => a + f.size, 0);
+  xhr.upload.onprogress = (e) => {
+    const pct = e.lengthComputable ? e.loaded / e.total : 0;
+    $("upfill").style.width = Math.round(pct * 100) + "%";
+    $("uptext").textContent = pct >= 1 ? "上传完成，正在交给本机…" : `上传中 ${Math.round(pct * 100)}% · ${fmtMB(total)}`;
+  };
+  xhr.onload = () => {
+    let data = null;
+    try { data = JSON.parse(xhr.responseText); } catch (e) { /* 非 JSON */ }
+    finishUpload();
+    if (xhr.status === 200 && data) { resetPick(); refresh(); openDetail(data.id); return; }
+    if ([502, 503, 504].includes(xhr.status)) setOffline(true);
+    $("uperr").textContent = (data && data.detail) || (xhr.status === 413 ? "文件太大" : `上传失败（${xhr.status}）`);
+  };
+  xhr.onerror = () => { finishUpload(); $("uperr").textContent = "上传中断，检查网络后重试。"; };
+  xhr.open("POST", "api/jobs");
+  xhr.setRequestHeader("X-Manga-Action", "1");
+  xhr.send(fd);
+}
+
+function finishUpload() {
+  S.uploading = false;
+  $("go").disabled = $("clear").disabled = false;
+  $("upbar").classList.remove("show");
+  $("upfill").style.width = "0";
+}
+
+// ── 详情 ──
+function openDetail(id) {
+  S.detailId = id;
+  S.detail = null;
+  S.thumbs.clear();
+  $("grid").replaceChildren();
+  $("home").classList.add("hidden");
+  $("detail").classList.remove("hidden");
+  if (location.hash !== "#" + id) history.pushState(null, "", "#" + id);
+  window.scrollTo(0, 0);
+  refresh();
+}
+
+function closeDetail() {
+  S.detailId = null;
+  S.detail = null;
+  closeViewer();
+  $("detail").classList.add("hidden");
+  $("home").classList.remove("hidden");
+  if (location.hash) history.pushState(null, "", location.pathname + location.search);
+  renderJobs();
+}
+
+function previewUrl(j, p, which) {
+  return `files/${j.id}/preview/${p.stem}_${which}.jpg?v=${encodeURIComponent(p.status + (p.seconds || ""))}`;
+}
+
+function renderDetail() {
+  const j = S.detail;
+  if (!j) return;
+  const sum = ((S.state && S.state.jobs) || []).find((x) => x.id === j.id) || {};
+  const done = j.pages.filter((p) => p.status === "rendered" || p.status === "no_text").length;
+  const failed = j.pages.filter((p) => p.status === "failed").length;
+  const st = jobStatus({ ...sum, ...j, done, failed, total: j.total });
+  $("dname").textContent = j.name;
+  $("dmeta").replaceChildren(h("span", { class: "badge " + st.cls }, st.text), " ",
+    jobMeta({ ...sum, ...j, done, total: j.total }) + (j.gemini_calls ? ` · Gemini ${j.gemini_calls} 次` : ""));
+  const pct = j.total ? Math.round(100 * done / j.total) : 0;
+  $("dbar").firstChild.style.width = pct + "%";
+  $("dbar").classList.toggle("hidden", !ACTIVE.includes(j.status));
+  const notes = [];
+  if (j.waiting) notes.push(j.waiting);
+  if (j.error) notes.push(j.error);
+  if (sum.cancelling) notes.push("正在取消：当前这一页翻完就停。");
+  const review = j.pages.filter((p) => p.review && p.review.length).length;
+  if (review) notes.push(`${review} 页有待复核的字（Gemini 说有字，但没找到可靠位置，保留了原图）。`);
+  $("dnote").textContent = notes.join(" ");
+
+  // 按钮组合变了才重建，免得轮询刷新时正好点在被替换掉的按钮上
+  const btns = [];
+  if ((j.outputs || []).includes("pdf"))
+    btns.push(["pdf", () => h("a", { class: "btn primary", href: `files/${j.id}/result.pdf`, download: "" }, "下载 PDF")]);
+  if ((j.outputs || []).includes("zip"))
+    btns.push(["zip", () => h("a", { class: "btn", href: `files/${j.id}/result.zip`, download: "" }, "下载 ZIP（原尺寸）")]);
+  if (ACTIVE.includes(j.status) && !sum.cancelling)
+    btns.push(["cancel", () => h("button", { class: "btn", onclick: () => action("cancel") }, "取消")]);
+  if (!ACTIVE.includes(j.status) && (failed || j.status === "cancelled" || j.status === "failed")) {
+    const label = j.status === "cancelled" ? "继续翻译" : "重试失败页";
+    btns.push(["retry" + label, () => h("button", { class: "btn", onclick: () => action("retry") }, label)]);
+  }
+  if (!["preparing", "running"].includes(j.status))
+    btns.push(["delete", () => h("button", { class: "btn ghost danger", onclick: () => action("delete") }, "删除")]);
+  const act = $("dact"), sig = j.id + "|" + btns.map((b) => b[0]).join(",");
+  if (act.dataset.sig !== sig) {
+    act.replaceChildren(...btns.map((b) => b[1]()));
+    act.dataset.sig = sig;
+  }
+
+  renderGrid(j);
+  if ($("viewer").classList.contains("show")) renderViewer();
+}
+
+const PAGE_TAG = { pending: "等待", running: "翻译中", no_text: "无需翻译", failed: "失败" };
+
+function renderGrid(j) {
+  const grid = $("grid");
+  if (!j.pages.length) {
+    grid.replaceChildren(h("div", { class: "empty" }, j.status === "preparing" ? "正在拆分 PDF…" : "等待开始"));
+    S.thumbs.clear();
+    return;
+  }
+  if (grid.firstChild && grid.firstChild.classList.contains("empty")) grid.replaceChildren();
+  j.pages.forEach((p, i) => {
+    const key = p.status + "|" + (p.seconds || "");
+    const old = S.thumbs.get(p.stem);
+    if (old && old.key === key) return;
+    const ready = p.status !== "pending" && p.status !== "running";
+    const btn = h("button", { class: "thumb" + (p.status === "running" ? " running" : ""), title: p.name,
+                              onclick: () => ready && openViewer(i) },
+      ready ? h("img", { src: previewUrl(j, p, "s"), alt: p.name, loading: "lazy" })
+            : h("span", { class: "ph" }, PAGE_TAG[p.status]),
+      h("span", { class: "num" }, String(i + 1)),
+      ready && PAGE_TAG[p.status] ? h("span", { class: "tag" + (p.status === "failed" ? " bad" : "") }, PAGE_TAG[p.status]) : null);
+    if (old) old.el.replaceWith(btn); else grid.append(btn);
+    S.thumbs.set(p.stem, { key, el: btn });
+  });
+}
+
+async function action(kind) {
+  const j = S.detail;
+  if (!j) return;
+  if (kind === "delete" && !confirm(`删除「${j.name}」的原图和译图？删除后不能恢复。`)) return;
+  $("derr").textContent = "";
+  try {
+    if (kind === "delete") { await api(`api/jobs/${j.id}`, { method: "DELETE" }); closeDetail(); }
+    else await api(`api/jobs/${j.id}/${kind}`, { method: "POST" });
+  } catch (e) { $("derr").textContent = e.message; }
+  refresh();
+}
+
+// ── 看图 ──
+function readyPages() { return S.detail ? S.detail.pages.filter((p) => p.status !== "pending" && p.status !== "running") : []; }
+
+function openViewer(pageIndex) {
+  const stem = S.detail.pages[pageIndex].stem;
+  S.view.idx = Math.max(0, readyPages().findIndex((p) => p.stem === stem));
+  $("viewer").classList.add("show");
+  document.body.style.overflow = "hidden";
+  renderViewer();
+}
+
+function closeViewer() {
+  $("viewer").classList.remove("show");
+  document.body.style.overflow = "";
+}
+
+function renderViewer() {
+  const pages = readyPages();
+  if (!pages.length) { closeViewer(); return; }
+  S.view.idx = Math.min(S.view.idx, pages.length - 1);
+  const p = pages[S.view.idx], j = S.detail;
+  const src = previewUrl(j, p, S.view.which);
+  if ($("vimg").getAttribute("src") !== src) $("vimg").src = src;
+  $("vimg").alt = p.name;
+  $("vtitle").textContent = `${j.pages.indexOf(p) + 1} / ${j.total} · ${p.name}`;
+  for (const b of $("vseg").children) b.classList.toggle("on", b.dataset.v === S.view.which);
+  const note = [];
+  if (p.status === "failed") note.push("这一页翻译失败，显示的是原图：" + (p.error || ""));
+  if (p.status === "no_text") note.push("这一页没有需要翻译的字。");
+  if (p.review && p.review.length) note.push("待复核：" + p.review.join("、"));
+  $("vnote").textContent = note.join(" ");
+  $("vprev").disabled = S.view.idx === 0;
+  $("vnext").disabled = S.view.idx === pages.length - 1;
+  for (const k of [S.view.idx - 1, S.view.idx + 1])
+    if (pages[k]) new Image().src = previewUrl(j, pages[k], S.view.which);
+}
+
+function stepViewer(d) {
+  const n = readyPages().length;
+  S.view.idx = Math.min(n - 1, Math.max(0, S.view.idx + d));
+  renderViewer();
+}
+
+// ── 轮询 ──
+async function refresh() {
+  clearTimeout(S.timer);
+  try {
+    S.state = await api("api/state");
+    if (S.detailId) {
+      try { S.detail = await api(`api/jobs/${S.detailId}`); }
+      catch (e) { if (e.status === 404) { closeDetail(); } else throw e; }
+    }
+  } catch (e) { /* 离线横幅已处理 */ }
+  renderService();
+  updateTitle();
+  if (S.detailId) renderDetail(); else renderJobs();
+  const busy = S.state && S.state.jobs.some((j) => ACTIVE.includes(j.status));
+  S.timer = setTimeout(refresh, S.offline ? 15000 : busy ? 5000 : 30000);
+}
+
+// ── 事件 ──
+$("pick").onclick = () => $("file").click();
+$("file").onchange = (e) => pickFiles(e.target.files);
+$("clear").onclick = resetPick;
+$("go").onclick = upload;
+$("back").onclick = closeDetail;
+const drop = $("drop");
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => pickFiles(e.dataTransfer.files));
+$("vclose").onclick = closeViewer;
+$("vprev").onclick = () => stepViewer(-1);
+$("vnext").onclick = () => stepViewer(1);
+$("vseg").onclick = (e) => { const v = e.target.dataset && e.target.dataset.v; if (v) { S.view.which = v; renderViewer(); } };
+document.addEventListener("keydown", (e) => {
+  if (!$("viewer").classList.contains("show")) return;
+  if (e.key === "Escape") closeViewer();
+  else if (e.key === "ArrowLeft") stepViewer(-1);
+  else if (e.key === "ArrowRight") stepViewer(1);
+  else if (e.key === " ") { e.preventDefault(); S.view.which = S.view.which === "t" ? "o" : "t"; renderViewer(); }
+});
+let touchX = null;
+$("vimgbox").addEventListener("touchstart", (e) => {
+  const zoomed = window.visualViewport && window.visualViewport.scale > 1.01;   // 放大看图时滑动是平移，不翻页
+  touchX = e.touches.length === 1 && !zoomed ? e.touches[0].clientX : null;
+}, { passive: true });
+$("vimgbox").addEventListener("touchend", (e) => {
+  if (touchX === null) return;
+  const dx = e.changedTouches[0].clientX - touchX;
+  touchX = null;
+  if (Math.abs(dx) > 60) stepViewer(dx < 0 ? 1 : -1);
+});
+window.addEventListener("popstate", () => {
+  const id = location.hash.slice(1);
+  if (id && id !== S.detailId) openDetail(id); else if (!id && S.detailId) closeDetail();
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+
+if (location.hash.length > 1) openDetail(location.hash.slice(1)); else refresh();
+</script>
+</body>
+</html>

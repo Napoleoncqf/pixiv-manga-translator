@@ -397,6 +397,16 @@ class AppTests(Base):
             r = c.delete(f"/api/jobs/{job_id}", headers={"X-Manga-Action": "1"})
             self.assertEqual(r.status_code, 200)
 
+    def test_index_page_served_without_external_resources(self):
+        with self.client() as c:
+            r = c.get("/")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("text/html", r.headers["content-type"])
+            self.assertIn("漫画翻译", r.text)
+            self.assertNotRegex(r.text, r"(src|href)=\"(https?:)?//")   # 不引外部 CDN
+            for path in ('"api/state"', "`api/jobs/${", "`files/${"):   # 相对路径：本机根目录和网站 /manga/ 都能用
+                self.assertIn(path, r.text)
+
     def test_write_requires_action_header_and_same_origin(self):
         with self.client() as c:
             self.assertEqual(self.upload(c, headers={}).status_code, 403)

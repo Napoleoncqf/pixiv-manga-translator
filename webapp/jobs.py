@@ -210,6 +210,7 @@ class JobManager:
             "status": job["status"], "total": job["total"], "done": len(done),
             "failed": sum(p["status"] == PAGE_FAILED for p in pages),
             "current": job.get("current"), "waiting": job.get("waiting"), "error": job.get("error"),
+            "cancelling": job["id"] in self._cancel,
             "outputs": job.get("outputs", []), "gemini_calls": job.get("gemini_calls", 0),
             "seconds_per_page": round(sum(timed) / len(timed), 1) if timed else None,
             "queue_position": (list(self._queue).index(job["id"]) + 1) if job["id"] in self._queue else None,
