@@ -70,6 +70,9 @@ pixiv_download/
 audit_result.json
 redo/
 
+# --- 网页服务的任务、上传和日志 ---
+webapp-data/
+
 # --- 评测输出 / 子代理临时文件 ---
 eval/
 .harness-tmp/

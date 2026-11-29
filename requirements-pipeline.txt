@@ -28,3 +28,12 @@ huggingface_hub
 
 # Vertex AI 鉴权
 google-auth
+
+# 网页上传服务（webapp/）
+fastapi
+uvicorn
+python-multipart
+PyMuPDF
+pywin32; sys_platform == "win32"
+psutil
+httpx          # 只有测试（fastapi TestClient）用

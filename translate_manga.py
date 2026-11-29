@@ -14,6 +14,7 @@
 import argparse
 import base64
 import fnmatch
+import gc
 import io
 import json
 import os
@@ -246,6 +247,21 @@ def get_lama():
         from pipeline.inpaint import LamaManga
         _MODELS["lama"] = LamaManga().load()
     return _MODELS["lama"]
+
+
+def release_models():
+    """释放 Koharu / LaMa 占的显存（网页服务空闲时用）。下次 get_layout / get_lama 会重新加载。"""
+    if not _MODELS:
+        return False
+    _MODELS.clear()
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+    return True
 
 
 def run_ctd(img_b64, shape):
