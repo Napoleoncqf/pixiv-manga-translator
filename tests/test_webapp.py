@@ -633,6 +633,34 @@ class PrivateAccessTests(Base):
             # 隧道入口上伪造本机 Host 也不行
             self.assertEqual(c.get("/api/state", headers={"X-Manga-Gateway": TOKEN}).status_code, 403)
 
+    def test_gateway_server_keeps_main_log_level(self):
+        # uvicorn 的日志配置是全局的：网关要是设 warning，主服务的启动、关闭日志就都没了
+        import http.client
+        import logging
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        logger = logging.getLogger("uvicorn.error")
+        old = logger.level
+        logger.setLevel(logging.INFO)
+        handlers = list(logging.getLogger("uvicorn").handlers)
+        try:
+            app = create_app(self.manager(start=False), private_access={"token": TOKEN}, gateway_port=port,
+                             auth_ready=lambda: True)
+            with TestClient(app):
+                self.assertEqual(logger.level, logging.INFO)
+                # 重新套默认 log_config 会换掉 handler，日志就不往 service.log 写了
+                self.assertEqual(logging.getLogger("uvicorn").handlers, handlers)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/api/state", headers={"Host": "isotopebase.com"})
+                    self.assertEqual(conn.getresponse().status, 403)
+                finally:
+                    conn.close()
+        finally:
+            logger.setLevel(old)
+
     def test_dpapi_roundtrip_and_validation(self):
         from webapp import private_access as P
         path = self.tmp / "cfg.json"
@@ -685,6 +713,25 @@ class ParentWatchTests(unittest.TestCase):
         parent.wait(10)
         wait_until(lambda: server.should_exit)
 
+    def test_any_of_several_parents_exiting_stops_server(self):
+        # 停止计划任务只结束外层 conhost，pwsh 还活着；两个都盯，任一没了就退
+        import subprocess
+        import sys
+        from types import SimpleNamespace
+        from webapp.app import watch_parent
+        pwsh = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        conhost = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+        try:
+            server = SimpleNamespace(should_exit=False)
+            watch_parent([pwsh.pid, conhost.pid], server, interval=0.05)
+            time.sleep(0.2)
+            self.assertFalse(server.should_exit)
+            conhost.wait(10)
+            wait_until(lambda: server.should_exit)
+        finally:
+            pwsh.kill()
+            pwsh.wait(10)
+
     def test_log_file_rotates_and_takes_over_stdio(self):
         import sys
         from webapp.app import open_log_file
@@ -701,6 +748,18 @@ class ParentWatchTests(unittest.TestCase):
         self.assertEqual((tmp / "service.log.1").read_bytes(), b"x" * 100)
         self.assertEqual(log.read_text(encoding="utf-8"), "译文 ♪\n")
         shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_console_event_logged_and_passed_on(self):
+        import os
+        if os.name != "nt":
+            self.skipTest("Windows 控制台事件")
+        from webapp import app as A
+        with self.assertLogs("manga.app", "WARNING") as cm:
+            A.log_console_events()
+            self.assertIsNotNone(A._CONSOLE_HANDLER)
+            self.assertFalse(A._CONSOLE_HANDLER(2))  # 不拦截，交给后面的处理函数
+        self.assertIn("收到控制台事件 CLOSE", cm.output[0])
+        self.assertIn("当时控制台上的进程", cm.output[1])
 
     def test_missing_parent_exits_immediately(self):
         from types import SimpleNamespace

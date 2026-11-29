@@ -250,7 +250,7 @@ venv-pipeline/Scripts/python -m webapp.app --no-private
 # 网站入口：先生成网关凭据（DPAPI 加密存在 ~/.local/share/isotope-maintenance/runtime/manga-private.json）
 venv-pipeline/Scripts/python -m webapp.setup_private
 
-# 常驻：注册计划任务 "Isotope Manga Translator"（当前用户登录时启动，失败自动重启）
+# 常驻：注册计划任务 "Isotope Manga Translator"（当前用户登录时启动，经 conhost 隐藏运行）
 pwsh -File webapp/Install-MangaTask.ps1
 Start-ScheduledTask -TaskName 'Isotope Manga Translator'
 ```
@@ -262,7 +262,9 @@ Start-ScheduledTask -TaskName 'Isotope Manga Translator'
 - 取消：当前页翻完就停；"继续翻译 / 重试失败页"只跑没完成的页，已翻译的页靠 `<页>.json` 续跑，不再调 Gemini。服务重启后没跑完的任务自动接着跑。
 - 显存：队列空 5 分钟后释放 Koharu / LaMa；每页开始前查本机照片小屋（`127.0.0.1:8292`），它在生图就先等。反过来照片小屋并不知道这边在跑，两边同时跑可能显存不够。
 - 数据和日志都在 `webapp-data/`（不进 Git）：`jobs/<任务>/`、`service.log`（超过 20 MB 轮换成 `.1`）、`service-console.log`（Python 起来之前的报错）、`saber-backend.log`、`private-bridge.log`。任务不会自动清理，在页面上删除。
-- 停止计划任务时服务会跟着退出（`--parent-pid`），SSH 隧道和 Saber 后端随服务一起结束（Job Object），不留孤儿进程；正在翻的那页下次启动接着跑。
+- 任务经 `conhost.exe` 启动 pwsh。系统默认终端是 Windows Terminal 时，直接启动的 pwsh 会弹出一个可见窗口（`-WindowStyle Hidden` 不管用），关掉它服务就被结束；2026-11-29 遇到过，服务启动几秒就死。
+- 停止计划任务只结束最外层的 conhost。服务盯着 conhost 和 pwsh（`--parent-pid` 给两次），任一没了就正常关闭；SSH 隧道和 Saber 后端随服务一起结束（Job Object），不留孤儿进程；正在翻的那页下次启动接着跑。
+- 服务中途退出后，任务不会自己再起来（计划任务的"失败重启"只管启动失败），要 `Start-ScheduledTask` 或重新登录。`service.log` 会记下收到的控制台事件（Ctrl+C、关窗口等）和当时挂在这个控制台上的进程。
 
 ## 配置项 (.env)
 

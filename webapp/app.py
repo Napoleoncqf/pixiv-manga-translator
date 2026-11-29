@@ -75,9 +75,11 @@ def create_app(manager: JobManager, *, private_access=None, gateway_port=None, b
     async def _start_gateway(app):
         import uvicorn
         from webapp.private_access import GatewayOnly
+        # log_config / log_level 都传 None：uvicorn 的日志配置是全局的，这里设 warning 会把主服务的
+        # 启动、关闭日志一起压掉
         server = uvicorn.Server(uvicorn.Config(GatewayOnly(app, private_access["token"]), host="127.0.0.1",
-                                               port=gateway_port, lifespan="off", log_level="warning",
-                                               access_log=False))
+                                               port=gateway_port, lifespan="off", log_config=None,
+                                               log_level=None, access_log=False))
         thread = threading.Thread(target=server.run, daemon=True, name="manga-private-gateway")
         thread.start()
         for _ in range(100):
@@ -207,7 +209,8 @@ def main():
     parser.add_argument("--data", default=str(DATA_ROOT))
     parser.add_argument("--no-private", action="store_true", help="不开私有网关和 SSH 隧道（只本机用）")
     parser.add_argument("--no-backend", action="store_true", help="不托管 Saber 后端（自己另开）")
-    parser.add_argument("--parent-pid", type=int, help="这个进程退出时本服务也退出（计划任务的启动脚本传自己的 PID）")
+    parser.add_argument("--parent-pid", type=int, action="append",
+                        help="这个进程退出时本服务也退出，可给多次（计划任务的启动脚本传自己和外层 conhost 的 PID）")
     parser.add_argument("--log-file", help="自己写日志（含 print 输出）；不经父进程管道，父进程没了也写得进去")
     args = parser.parse_args()
 
@@ -221,6 +224,7 @@ def main():
         except (AttributeError, ValueError):
             pass
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    log_console_events()
     from dotenv import load_dotenv
     load_dotenv(REPO_ROOT / ".env")  # Vertex 配置；不先加载的话 Gemini 状态要等第一次翻译才准
     from webapp.winjob import bind_children_to_this_process
@@ -259,18 +263,71 @@ def open_log_file(path: Path, max_bytes=20 << 20):
     return stream
 
 
-def watch_parent(pid, server, interval=2.0):
-    """父进程（计划任务里的 pwsh）没了就正常关闭：停止计划任务时只会结束 pwsh，不管它启动的 Python。"""
+_CONSOLE_HANDLER = None
+
+
+def log_console_events():
+    """控制台事件（Ctrl+C、关窗口等）到来时记一笔：事件类型，以及当时挂在本控制台上的进程。
+
+    不拦截，返回 False 交给后面的处理函数（Python 的 SIGINT / SIGBREAK）。外部进程要给本控制台发
+    Ctrl+C 得先挂上来，所以它会出现在名单里。"""
+    global _CONSOLE_HANDLER
+    if os.name != "nt" or _CONSOLE_HANDLER is not None:
+        return
+    import ctypes
+    from ctypes import wintypes
     import psutil
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    kernel.SetConsoleCtrlHandler.argtypes = [handler_type, wintypes.BOOL]
+    kernel.SetConsoleCtrlHandler.restype = wintypes.BOOL
+    kernel.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    kernel.GetConsoleProcessList.restype = wintypes.DWORD
+    names = {0: "CTRL_C", 1: "CTRL_BREAK", 2: "CLOSE", 5: "LOGOFF", 6: "SHUTDOWN"}
+
+    @handler_type
+    def handler(event):
+        # 先记事件类型；进程名单只是尽力而为（CLOSE 只给 5 秒，控制台正在关时 API 也不一定靠得住）
+        log.warning("收到控制台事件 %s", names.get(event, event))
+        members = []
+        try:
+            buffer = (wintypes.DWORD * 64)()
+            count = kernel.GetConsoleProcessList(buffer, 64)
+            if count == 0 or count > 64:  # 0 是失败；装不下时只返回所需数量，不填缓冲区
+                members.append(f"列不出（返回 {count}）")
+            for pid in buffer[:count] if 0 < count <= 64 else []:
+                try:
+                    proc = psutil.Process(pid)
+                    members.append(f"{pid}:{proc.name()}<{proc.ppid()}")
+                except psutil.Error:
+                    members.append(f"{pid}:?")
+        except Exception as e:
+            members.append(f"查不到：{e}")
+        log.warning("当时控制台上的进程：%s", " ".join(members))
+        return False
+
+    if kernel.SetConsoleCtrlHandler(handler, True):
+        _CONSOLE_HANDLER = handler  # 留住引用，免得回调被回收
+    else:
+        log.warning("登记控制台事件处理失败（错误 %s），控制台事件不会记进日志", ctypes.get_last_error())
+
+
+def watch_parent(pids, server, interval=2.0):
+    """这些进程（计划任务里的 conhost 和 pwsh）任一没了就正常关闭。
+
+    停止计划任务只结束任务最外层的进程（现在是 conhost），不管它下面的 pwsh 和 Python。"""
+    import psutil
+    pids = [pids] if isinstance(pids, int) else list(pids)
     try:
-        parent = psutil.Process(pid)
+        parents = [psutil.Process(pid) for pid in pids]
     except psutil.NoSuchProcess:
-        parent = None
+        parents = []
 
     def run():
-        while parent is not None and parent.is_running():
+        while parents and all(p.is_running() for p in parents):
             time.sleep(interval)
-        log.info("父进程 %s 已退出，服务随之关闭", pid)
+        gone = [p.pid for p in parents if not p.is_running()] or pids
+        log.info("父进程 %s 已退出，服务随之关闭", ", ".join(map(str, gone)))
         server.should_exit = True
 
     threading.Thread(target=run, daemon=True, name="parent-watch").start()
