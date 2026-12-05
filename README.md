@@ -239,8 +239,9 @@ venv-pipeline/Scripts/python audit_translations.py "$S"            # 默认对�
 
 手机上传图片或 PDF，本机排队翻译，再取回译图、PDF 或 ZIP。入口有两个：
 
-- 本机：`http://127.0.0.1:8296/`（不需要登录）
-- 网站：`https://isotopebase.com/manga/`（Diary 登录。服务器 `127.0.0.1:18893` 经 SSH 反向隧道连到本机网关 `127.0.0.1:8297`；服务器端部署见 website 仓库 `docs/manga.md`）
+- 本机：`http://127.0.0.1:28296/`（不需要登录）
+- 网站：`https://isotopebase.com/manga/`（Diary 登录。服务器 `127.0.0.1:18893` 经 SSH 反向隧道连到本机网关 `127.0.0.1:28297`；服务器端部署见 website 仓库 `docs/manga.md`）
+- 本机端口要在系统动态端口范围之外（`netsh interface ipv4 show dynamicport tcp`）。这台电脑的动态范围被改成了 1024 起，Hyper-V / WSL 每次开机会在里面随机保留几段（`netsh interface ipv4 show excludedportrange protocol=tcp`），落进去就绑不上（WinError 10013）。2026-12-04 原来的 8296 / 8297 就是这样，改成了 28296 / 28297。
 
 ```bash
 # 前台跑（开发 / 排错）。会自己拉起 Saber 后端（SABER_HEADLESS=1，只听 127.0.0.1）；

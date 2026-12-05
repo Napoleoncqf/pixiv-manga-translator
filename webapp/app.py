@@ -1,6 +1,6 @@
 """本机网页服务：上传图片 / PDF，排队翻译，取回译图。
 
-本地入口 http://127.0.0.1:8296/ 直接用；网站 https://isotopebase.com/manga/ 经私有网关进来，
+本地入口 http://127.0.0.1:28296/ 直接用；网站 https://isotopebase.com/manga/ 经私有网关进来，
 来自网站 Host 的请求必须带网关凭据（nginx 在 Diary 登录通过后注入），写请求另查 Origin 和动作头。
 """
 from __future__ import annotations
@@ -27,7 +27,10 @@ from webapp.jobs import MAX_PAGES, MAX_UPLOAD_BYTES, PREVIEW_RE, JobError, JobMa
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = REPO_ROOT / "webapp-data"
 INDEX_HTML = Path(__file__).parent / "static" / "index.html"
-LOCAL_PORT = 8296
+# 本机入口；私有网关用下一个端口。要在系统动态端口范围之外：这台电脑的动态范围是 1024–15000
+# （Windows 默认 49152 起），Hyper-V / WSL 每次开机会从里面随机保留几段，2026-12-04 开机后保留了
+# 8291–8390，原来的 8296 / 8297 绑不上（WinError 10013），服务起不来。28296 不在当前范围里，也不在默认范围里
+LOCAL_PORT = 28296
 PUBLIC_HOST = "isotopebase.com"
 PUBLIC_ORIGIN = "https://isotopebase.com"
 GATEWAY_HEADER = "x-manga-gateway"
